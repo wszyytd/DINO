@@ -286,3 +286,27 @@ python -u train_experiment8_view_heading.py --hflip --allow-incomplete-val
 沿用采集清单按背景留出的多场景验证集。地点 64 的 84 张现成抠图另作验收，报告同时按 Charger、Lincoln 和三组车辆分开统计。默认 40 轮，使用末轮权重。`--allow-incomplete-val` 只允许跳过本地缺失文件的多场景验证案例。训练案例及地点 64 都必须齐全。若服务器保有完整验证集，开关仍会使用全部可读案例。`--audit-only` 只检查数据与划分，无需加载模型。
 
 结果在 `out/experiment8_view_heading_*`，包含朝向头权重 `last.pt`、逐图预测、训练曲线和 `report.md`。报告给出平均及中位圆周误差、误差 ≤25° 和 ≥135° 的比例，并复查 `B/11` 对两车各自的 10 图原型库时，`12` 是否排在 `22/23` 前以及全库首选。这里只测朝向预测和选图，固定容量读写及腾位留待回放实验。
+
+#### 预测朝向四格回放
+
+在服务器仓库根目录启用 `dino-probe` 后运行。
+
+```bash
+python -u run_experiment8_heading_replay.py --heading out/experiment8_view_heading_mj9xvonn/last.pt
+```
+
+直接读取末轮朝向头，复用地点 64 的原始抠图、两条各 20 步的写入序列和第 100 轮 Writer、Reader。所有方法共享同一批查询，无需训练。预测朝向组按 25° 圆周角差判重，查询时针对两辆候选车分别按预测角差选图，再由 Reader 判定身份。
+
+| 方法 | 写入 | 查询 |
+| --- | --- | --- |
+| `grid_write_grid_read` | 4×4 去重，满仓拒收新方向 | 4×4 硬路由 |
+| `heading_refuse` | 预测朝向判重，满仓拒收新方向 | 预测朝向 |
+| `heading_keep_older` | 预测朝向判重，最近的一对保留较早原型 | 预测朝向 |
+| `heading_keep_spread` | 预测朝向判重，移除最近的一对中更靠近剩余原型的一份 | 预测朝向 |
+| `unlimited_heading` | 全存 | 预测朝向 |
+| `pose_replace_pose_read` | 真实位姿判重，最近的一对保留较早原型 | 真实位姿 |
+| `pose_keep_spread` | 真实位姿判重，移除最近的一对中更靠近剩余原型的一份 | 真实位姿 |
+
+两种腾位都把新原型和四份旧原型一起比较。如果选中要移除的是新原型，本次记为拒收。真实方位还用于统计每道题的两辆候选车能否各找一份 25° 以内的近图。
+
+结果写到 `out/experiment8_heading_replay_*`。`report.md` 包含四方向身份结果、晚到车尾和末步方向覆盖，并列出两种腾位规则判定不同的末步题。`writes.json` 记录每步写入后的图库及近图覆盖变化。`questions.json` 保存每道题的选图、路由所用角差、真实角差和 Reader 原始分。`headings.json` 记录这次用朝向头重新计算的预测角。

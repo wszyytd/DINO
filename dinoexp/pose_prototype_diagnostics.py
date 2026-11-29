@@ -17,9 +17,18 @@ MODES = {
     "pose_replace_pose_read": ("pose_replace", "pose"),
     "unlimited_pose_read": ("unlimited", "pose"),
 }
+HEADING_MODES = {
+    "grid_write_grid_read": ("grid", "grid"),
+    "heading_refuse": ("heading", "heading"),
+    "heading_keep_older": ("heading_replace", "heading"),
+    "heading_keep_spread": ("heading_spread", "heading"),
+    "unlimited_heading": ("unlimited", "heading"),
+    "pose_replace_pose_read": ("pose_replace", "pose"),
+    "pose_keep_spread": ("pose_spread", "pose"),
+}
 
 
-def update_pose_bank(bank, incoming, angles, near, *, replace=False):
+def update_pose_bank(bank, incoming, angles, near, *, replace=False, prefer_spread=False):
     def gap(a, b):
         return angular_gap(angles[a.camera], angles[b.camera])
 
@@ -38,10 +47,16 @@ def update_pose_bank(bank, incoming, angles, near, *, replace=False):
     choices = [*bank, incoming]
     i, j = min(combinations(range(len(choices)), 2), key=lambda pair: gap(choices[pair[0]], choices[pair[1]]))
     result.update(redundant_pair=[choices[i].camera, choices[j].camera], pair_gap=gap(choices[i], choices[j]))
-    if j == len(bank):
+    evict = j
+    if prefer_spread:
+        other = [p for k, p in enumerate(choices) if k not in (i, j)]
+        # In the closest pair, keep the observation farther from the remaining views.
+        distances = [min(gap(choices[k], p) for p in other) for k in (i, j)]
+        evict = i if distances[0] < distances[1] else j
+        result["pair_distances_to_rest"] = distances
+    if evict == len(bank):
         return dict(result, event="rejected_full")
-    # Retain the older observation when freeing the newer, geometrically redundant slot.
-    removed = bank.pop(j)
+    removed = bank.pop(evict)
     bank.append(incoming)
     return dict(result, event="replaced_redundant", evicted_camera=removed.camera)
 
@@ -57,38 +72,77 @@ def read_pose(model, banks, angles, query_angles, reference, valid):
 
 @torch.inference_mode()
 def replay_pose(model, route, probes, encoded, threshold, near):
+    return _replay(model, route, probes, encoded, threshold, near, MODES)
+
+
+@torch.inference_mode()
+def replay_heading(model, route, probes, encoded, threshold, near, headings):
+    return _replay(model, route, probes, encoded, threshold, near, HEADING_MODES, headings)
+
+
+def _closest_gaps(bank, poses, query_angles):
+    return [min((angular_gap(a, poses[p.camera]) for p in bank), default=None) for a in query_angles]
+
+
+def _coverage_changes(before, after, probes, near):
+    changes = []
+    for old, new, probe in zip(before, after, probes, strict=True):
+        if (old is not None and old <= near) != (new is not None and new <= near):
+            changes.append(dict(query=probe["query"], view=probe["view"], before_gap=old, after_gap=new))
+    return changes
+
+
+def _replay(model, route, probes, encoded, threshold, near, modes, headings=None):
     observations, reference, valid, query_keys = encoded
     ids = route["identities"]
     angles = [{s["camera_index"]: s["azimuth"] for s in route["samples"].values() if s["identity"] == uid}
               for uid in ids]
     query_angles = [p["query_azimuth"] for p in probes]
+    write_names = tuple(dict.fromkeys(write for write, _ in modes.values()))
+    routing = {"pose": (angles, query_angles)}
+    if headings is not None:
+        bank_headings = [dict() for _ in ids]
+        for key, predicted in headings.items():
+            sample = route["samples"][key]
+            bank_headings[ids.index(sample["identity"])][sample["camera_index"]] = predicted
+        routing["heading"] = (bank_headings, [headings[p["query"]] for p in probes])
     rows, events = [], []
     for sequence, orders in SEQUENCES.items():
-        banks = {name: [[], []] for name in dict.fromkeys(write for write, _ in MODES.values())}
+        banks = {name: [[], []] for name in write_names}
         arrivals = [(j, cam) for frame in zip(*orders, strict=True) for j, cam in enumerate(frame)]
         for step, (idx, cam) in enumerate(arrivals, 1):
             uid = ids[idx]
             incoming = observations[uid, cam][2]
-            decisions = {
-                "grid": update_bank(banks["grid"][idx], incoming, "keep", threshold),
-                "pose": update_pose_bank(banks["pose"][idx], incoming, angles[idx], near),
-                "pose_replace": update_pose_bank(banks["pose_replace"][idx], incoming, angles[idx], near, replace=True),
-                "unlimited": update_bank(banks["unlimited"][idx], incoming, "unlimited", threshold),
-            }
-            writes = {name: dict(decisions[write], banks=[[p.camera for p in bank] for bank in banks[write]])
-                      for name, (write, _) in MODES.items()}
+            decisions = {}
+            for write in write_names:
+                pair = banks[write]
+                bank = pair[idx]
+                if headings is not None:
+                    before = _closest_gaps(bank, angles[idx], query_angles)
+                if write in ("grid", "unlimited"):
+                    event = update_bank(bank, incoming, "keep" if write == "grid" else "unlimited", threshold)
+                else:
+                    role, _, eviction = write.partition("_")
+                    event = update_pose_bank(bank, incoming, routing[role][0][idx], near,
+                                             replace=bool(eviction), prefer_spread=eviction == "spread")
+                if headings is not None:
+                    after = _closest_gaps(bank, angles[idx], query_angles)
+                    event["coverage_changes"] = _coverage_changes(before, after, probes, near)
+                decisions[write] = dict(event, banks=[[p.camera for p in bank] for bank in pair])
+            writes = {name: decisions[write] for name, (write, _) in modes.items()}
             events.append(dict(route=route["id"], sequence=sequence, step=step, identity=uid, camera=cam, writes=writes))
             if step == 1:
                 continue
             reads = {}
-            for name, (write, read) in MODES.items():
+            for name, (write, read) in modes.items():
                 pair = banks[write]
                 if read == "grid":
                     logits, picked = read_banks(model, pair, reference, valid, query_keys)
                 else:
-                    logits, picked = read_pose(model, pair, angles, query_angles, reference, valid)
-                coverage = [[min(angular_gap(a, poses[p.camera]) for p in bank)
-                             for bank, poses in zip(pair, angles, strict=True)] for a in query_angles]
+                    used_angles, used_queries = routing[read]
+                    logits, picked = read_pose(model, pair, used_angles, used_queries, reference, valid)
+                coverage = list(zip(*(_closest_gaps(bank, poses, query_angles)
+                                      for bank, poses in zip(pair, angles, strict=True)), strict=True))
                 reads[name] = logits.cpu().tolist(), picked, coverage
             for i, probe in enumerate(probes):
                 label = ids.index(probe["identity"])
@@ -96,8 +150,13 @@ def replay_pose(model, route, probes, encoded, threshold, near):
                 for name, (logits, pick, coverage) in reads.items():
                     selected = [dict(value, angle_gap=angular_gap(query_angles[i], pose[value["camera"]]))
                                 for value, pose in zip(pick[i], angles, strict=True)]
+                    read = modes[name][1]
+                    if headings is not None and read != "grid":
+                        used_angles, used_queries = routing[read]
+                        for value, pose in zip(selected, used_angles, strict=True):
+                            value["routing_gap"] = angular_gap(used_queries[i], pose[value["camera"]])
                     row[name] = dict(score_pair(logits[i], [True, True], label), logits=logits[i], selected=selected,
-                                     closest_available_gaps=coverage[i])
+                                     closest_available_gaps=list(coverage[i]))
                 rows.append(dict(route=route["id"], sequence=sequence, step=step, identity=probe["identity"],
                                  view=probe["view"], query=probe["query"], candidates=ids, scores=row))
     return rows, events
