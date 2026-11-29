@@ -43,13 +43,17 @@ def encode_route(runtime, root, model, route):
         if key in write_keys:
             tokens, valid = encode_crop(runtime, crop, "observations")
             observations[key] = runtime.tensor(tokens), runtime.tensor(valid)
-            photo = prepare_reference(crop, runtime.cfg["image_size"])[0]
-            raw = runtime.tensor(runtime.raw([photo])[0])
+            if model is not None:
+                photo = prepare_reference(crop, runtime.cfg["image_size"])[0]
+                raw = runtime.tensor(runtime.raw([photo])[0])
         else:
             raw, _, tokens, valid = runtime.reference(crop, pixel_hash(crop))
             raw = raw[0]
             references[key] = runtime.tensor(tokens), runtime.tensor(valid)
-        grids[key] = keys_from_sample(runtime, root, sample, raw)["foreground_grid"]
+        if model is not None:
+            grids[key] = keys_from_sample(runtime, root, sample, raw)["foreground_grid"]
+    if model is None:  # Saved headings can be replayed without a second heading inference.
+        return (observations, references), {}
     values = predict_angles(model, torch.stack(list(grids.values())).to(torch.float16), batch_size=32)
     if not all(map(math.isfinite, values)):
         raise ValueError(f"{route['id']}: non-finite heading predictions")
@@ -78,23 +82,37 @@ def _minimum_gaps(probes, samples, histories):
              for history in histories] for q in probes]
 
 
-def _read_prototypes(model, refs, valids, probes, samples, banks, write_keys, headings):
-    state = model.initial_state(len(probes), len(banks), refs.device, refs.dtype)
-    slots, seen = state["slots"].clone(), state["seen"].clone()
-    selections = [[] for _ in probes]
-    keys_by_bank = [[write_keys[p.camera] for p in bank] for bank in banks]
-    for i, q in enumerate(probes):
-        for j, keys in enumerate(keys_by_bank):
+def select_prototypes(probes, samples, keys_by_bank, headings):
+    selections = []
+    for q in probes:
+        pair = []
+        for keys in keys_by_bank:
             if not keys:
-                selections[i].append(None)
+                pair.append(None)
                 continue
-            best = min(range(len(keys)), key=lambda p: angular_gap(headings[q], headings[keys[p]]))
-            key = keys[best]
-            selections[i].append(dict(sample=key, angle_gap=angular_gap(samples[q]["azimuth"], samples[key]["azimuth"]),
-                                      routing_gap=angular_gap(headings[q], headings[key])))
-            slots[i, j] = banks[j][best].slots
-            seen[i, j] = True
-    logits = model.score(refs, valids, dict(state, slots=slots, seen=seen))
+            key = min(keys, key=lambda k, q=q: angular_gap(headings[q], headings[k]))
+            pair.append(dict(sample=key, angle_gap=angular_gap(samples[q]["azimuth"], samples[key]["azimuth"]),
+                             routing_gap=angular_gap(headings[q], headings[key])))
+        selections.append(pair)
+    return selections
+
+
+def score_prototypes(model, refs, valids, selections, slots_by_key):
+    state = model.initial_state(len(selections), len(selections[0]), refs.device, refs.dtype)
+    slots, seen = state["slots"].clone(), state["seen"].clone()
+    for i, pair in enumerate(selections):
+        for j, pick in enumerate(pair):
+            if pick is not None:
+                slots[i, j] = slots_by_key[pick["sample"]]
+                seen[i, j] = True
+    return model.score(refs, valids, dict(state, slots=slots, seen=seen)), seen
+
+
+def _read_prototypes(model, refs, valids, probes, samples, banks, write_keys, headings):
+    keys_by_bank = [[write_keys[p.camera] for p in bank] for bank in banks]
+    selections = select_prototypes(probes, samples, keys_by_bank, headings)
+    slots_by_key = {write_keys[p.camera]: p.slots for bank in banks for p in bank}
+    logits, seen = score_prototypes(model, refs, valids, selections, slots_by_key)
     return logits, seen, selections, _minimum_gaps(probes, samples, keys_by_bank)
 
 

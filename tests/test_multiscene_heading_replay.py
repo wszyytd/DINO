@@ -101,3 +101,51 @@ class MultisceneHeadingTests(unittest.TestCase):
             capture[sorted(SCENES)[0]] = ("val", "changed_background")
             with self.assertRaisesRegex(ValueError, "original eight"):
                 verify_experiment7(folder, plan, "dataset", capture)
+
+    def test_paired_true_angle_readout_keeps_the_formal_control(self):
+        from dinoexp.multiscene_pose_readout import plan_selections, score_route
+        from dinoexp.multiscene_pose_report import report, summarize
+
+        route = route_fixture()
+        writes, queries = route_inputs(route)
+        torch.set_num_threads(1)
+        torch.manual_seed(9)
+        features = tuple({k: (torch.randn(4, 12), torch.ones(4, dtype=torch.bool)) for k in keys}
+                         for keys in (writes, queries))
+        pred = {k: s["azimuth"] for k, s in route["samples"].items()}
+        pred["B_second"] = 1.  # A rear observation misclassified as a duplicate of the front.
+        headings = [dict(sample=k, predicted_azimuth=v, role="write" if k in writes else "query",
+                         **route["samples"][k]) for k, v in pred.items()]
+        results = {}
+        for w in ("experiment7", "epoch100"):
+            model = EvidenceMatcher(dim=12, heads=3).eval()
+            baseline, events = compare_route(model, route, features, pred)
+            design = plan_selections(route, headings, events)
+            picks = design[1][-1]["policies"]["all"]["picks"]
+            i = queries.index("B_rear")
+            self.assertEqual([p["sample"] for p in picks["four_pt"][i]], ["A_second", "B_first"])
+            self.assertEqual([p["sample"] for p in picks["four_tt"][i]], ["A_second", "B_second"])
+            rows, diff = score_route(model, route, features, design, baseline)
+            self.assertLess(diff, 1e-5)
+            results[w] = rows
+            for row in rows[-4:]:
+                self.assertEqual(row["scores"]["all"]["full_true"]["logits"],
+                                 row["scores"]["all"]["four_tt"]["logits"])
+        summary = summarize(results)
+        stats = summary["pooled"]["all"]["four_tt"]["experiment7"]
+        self.assertEqual(stats["newly_near"]["n"], 2)
+        self.assertEqual(stats["first_to_final"]["n"], 4)
+        self.assertEqual(summary["pooled"]["skip_boundary"]["four_tt"]["epoch100"]["near"]["n"], 2)
+        self.assertIn("平衡准确率", report(summary))
+
+    def test_balanced_accuracy_and_paired_errors(self):
+        from dinoexp.multiscene_pose_report import paired
+
+        yes = dict(decision="target", margin=1.)
+        no = dict(decision="other", margin=-1.)
+        reject = dict(decision="null", margin=None)
+        s = paired([("A", yes, yes), ("A", no, yes), ("B", yes, reject)])
+        self.assertEqual((s["gained"], s["lost"], s["net"]), (1, 1, 0))
+        self.assertEqual((s["balanced_before"], s["balanced_after"]), (.75, .5))
+        self.assertEqual((s["wrong_car"], s["no_match"], s["margin_delta_n"]), (0, 1, 2))
+        self.assertIsNone(paired([("B", yes, yes)])["balanced_after"])
