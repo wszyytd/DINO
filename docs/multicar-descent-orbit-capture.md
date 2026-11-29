@@ -14,9 +14,9 @@ conda activate carla10
 
 python capture_multicar_descent_orbit.py --stage dry-run
 python capture_multicar_descent_orbit.py --stage dry-run --pilot
-python capture_multicar_descent_orbit.py --stage preflight --pilot
-python -u capture_multicar_descent_orbit.py --stage capture --pilot
-python capture_multicar_descent_orbit.py --stage validate --pilot
+python capture_multicar_descent_orbit.py --stage preflight --pilot && \
+python -u capture_multicar_descent_orbit.py --stage capture --pilot && \
+python capture_multicar_descent_orbit.py --stage validate --pilot && \
 python capture_multicar_descent_orbit.py --stage preview --pilot
 ```
 
@@ -27,9 +27,9 @@ python capture_multicar_descent_orbit.py --stage preview --pilot
 ```bash
 cd /mnt/fast18/sunbo/DINO
 conda activate carla10
-python capture_multicar_descent_orbit.py --stage preflight
-python -u capture_multicar_descent_orbit.py --stage capture
-python capture_multicar_descent_orbit.py --stage validate
+python capture_multicar_descent_orbit.py --stage preflight && \
+python -u capture_multicar_descent_orbit.py --stage capture && \
+python capture_multicar_descent_orbit.py --stage validate && \
 python capture_multicar_descent_orbit.py --stage preview
 ```
 
@@ -74,6 +74,33 @@ azimuth = (math.degrees(math.atan2(cam_y-car_y, cam_x-car_x)) - car_yaw + 180) %
 - `failed/<scene>/attempt_NN/` 保留失败的原图、局部日志以及 `failure.json`。拒收前写入的 JSON 保留当时的路径前缀，见 `recorded_path_prefix`。原始 RGB 重复、主/查相机位置重合、掩膜与校准不匹配、标注或文件损坏均会使验证失败。预览是派生文件，不作为训练输入。
 
 ## 恢复及测试
+
+### 整轮采集结束，部分背景已耗尽重试次数
+
+当 capture 输出 `5/8 backgrounds accepted` 这类结果时，退出码为 2。默认 validate 和 preview 要求全场通过。以下命令核验已封存的部分采集并生成已通过场景的预览，可用于提交 `4257ed2` 产生的数据。
+
+```bash
+cd /mnt/fast18/sunbo/DINO
+git pull --ff-only origin codex/evidence-memory-v1
+conda activate carla10
+python capture_multicar_descent_orbit.py --stage preview --allow-partial
+```
+
+部分预览位于 `data/multicar_descent_orbit_v1/preview_partial/index.html`，页首显示已通过数和计划数。同步整个数据目录以查看原始 RGB。单独执行 `--stage validate --allow-partial` 可以输出重算的质量统计，其中 `complete` 保持为 `false`。采集结束后才能使用部分审核，原始资产摘要、标注和根目录封存摘要都会核对。
+
+补采使用新的 `data/multicar_descent_orbit_v1_recovery`。先核验来源，复制通过的场景及其此前的尝试记录，再为缺失组合重新分配出生点。训练与验证划分、车款、颜色、相机路径、遮挡要求和角度覆盖要求沿用原配置。新选点排除以前实际拒收过的出生点，保留背景间距和原有成功背景的全部备选点，按地面车位和低空环绕附近的静态净空排序。默认每个缺失背景最多 12 次拒收，可在创建新补采目录时用 `--attempts N` 设置。只有服务器采集与严格验证通过后，补采目录才能作为完整数据集使用。
+
+```bash
+cd /mnt/fast18/sunbo/DINO
+conda activate carla10
+python -u recover_multicar_descent_orbit.py && \
+python capture_multicar_descent_orbit.py --stage validate --output data/multicar_descent_orbit_v1_recovery && \
+python capture_multicar_descent_orbit.py --stage preview --output data/multicar_descent_orbit_v1_recovery
+```
+
+补采运行中断后使用 `python -u recover_multicar_descent_orbit.py --resume`。若新一轮也耗尽重试，先查其 `failed/` 中的 `failure.json`、`quality.json` 和 `frames.jsonl`；继续换点时用 `--source` 指向本轮目录，`--output` 指向另一个新目录。每轮 manifest 在 `recovery` 中记录来源摘要、沿用的场景及排除的出生点。原目录普通 `--resume` 仅在既有预算内继续。
+
+### 采集过程中断
 
 正常中断后，在相同代码、配置、地图和输出目录上用原 capture 命令追加 `--resume`（pilot 保留 `--pilot`）。恢复先复查已完成场景；中断尝试归档并从新的尝试编号重拍。每场默认最多 6 次质量或放置拒收，耗尽后保留日志。严重终止遗留 `.capture.lock` 时，先确认没有采集进程、世界已恢复空闲且无遗留 actor，再移除该输出目录的陈旧锁。世界恢复报错后，先检查失败目录中的 `scene.json` 与服务器状态。
 

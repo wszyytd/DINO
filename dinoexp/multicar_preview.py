@@ -21,11 +21,13 @@ TAG = {
 }
 
 
-def preview(root):
+def preview(root, *, allow_partial=False):
     root = Path(root).resolve()
-    validate(root)
+    report = validate(root, allow_partial=allow_partial)
+    if not report["accepted"]:
+        raise ValueError("no accepted scenes to preview")
     manifest = read_json(root / "dataset_manifest.json")
-    dest = root / "preview"
+    dest = root / ("preview" if report["complete"] else "preview_partial")
     assets = dest / "assets"
     assets.mkdir(exist_ok=True, parents=True)
     scenes = []
@@ -93,6 +95,11 @@ def preview(root):
             )
         )
     page = HTML.replace("__SCENES__", json.dumps(scenes, ensure_ascii=True).replace("<", "\\u003c"))
+    if not report["complete"]:
+        page = page.replace(
+            "<h1>多车采集复核</h1>",
+            f"<h1>部分采集 · 已通过 {report['accepted']} / {report['requested']} 场</h1>",
+        )
     path = dest / "index.html"
     path.write_text(page, encoding="utf-8")
     return path

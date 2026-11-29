@@ -13,9 +13,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from capture_multicar_descent_orbit import CONFIG
+from recover_multicar_descent_orbit import prepare, replace_sites
 from dinoexp.core import pose_values
-from dinoexp.multicar_capture import check_path, inspect_world, placement
-from dinoexp.multicar_collection import audit, collect, files, validate
+from dinoexp.multicar_capture import capture_attempt, check_path, inspect_world, placement
+from dinoexp.multicar_collection import audit, collect, files, validate, root_hashes
 from dinoexp.multicar_descent_orbit import (
     clip,
     coverage,
@@ -29,7 +30,7 @@ from dinoexp.multicar_descent_orbit import (
     template,
 )
 from dinoexp.multicar_preview import preview
-from dinoexp.multiscene_capture import capture_lock, read_json
+from dinoexp.multiscene_capture import atomic_json, capture_lock, read_json
 from dinoexp.search_capture import intrinsics
 
 
@@ -394,3 +395,72 @@ class MulticarTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "unstable"):
             placement(dict(A=o), self.c)
+
+    def test_recover_sealed_legacy_run_with_missing_first_scene(self):
+        self.c["layout"]["max_attempts"] = 1
+        state, boxes = inspect_world(API, self.w, self.ver, self.c, True)
+        poses = [list(pose_values(t)) for t in self.w.map.get_spawn_points()]
+
+        def reject_first(carla, world, c, root, case, boxes):
+            if case["scene_id"] == "scene_00":
+                raise ValueError("could not spawn owned vehicle A")
+            capture_attempt(carla, world, c, root, case, boxes)
+
+        with TemporaryDirectory() as temp, self.simulator():
+            root = Path(temp) / "original"
+            dest = Path(temp) / "recovery"
+            with patch("dinoexp.multicar_collection.capture_attempt", side_effect=reject_first):
+                self.assertEqual(self.run_capture(root)["accepted"], 1)
+            m = read_json(root / "dataset_manifest.json")
+            m["sources"].pop("recover_multicar_descent_orbit.py")
+            m["sources"].update(
+                {
+                    "capture_multicar_descent_orbit.py": "ee95ed9354c036be9db4f4858e0d8082fae318062616555408ddfe1c460376d0",
+                    "dinoexp/multicar_collection.py": "5d284ddce6aec518f60949ec3094e5eed29af83dbea66b7e1e629fa9d7d281ec",
+                    "dinoexp/multicar_preview.py": "48fed122f0823b0f379bfdb7de89463dfd5f3cd22b7e9d1d442b8b31053a6b8c",
+                }
+            )
+            atomic_json(root / "dataset_manifest.json", m)
+            atomic_json(root / "dataset.sha256.json", root_hashes(root))
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                validate(root)
+            self.assertFalse(validate(root, allow_partial=True)["complete"])
+            page = preview(root, allow_partial=True)
+            self.assertIn("已通过 1 / 2", page.read_text(encoding="utf8"))
+            self.assertFalse((root / "preview").exists())
+            before = files(root)
+            copied = prepare(root, dest, m, state, poses, boxes, 3)
+            blocked = copied["recovery"]["excluded_spawn_points"]
+            new_ids = [a["index"] for a in copied["preflight"]["backgrounds"][0]["anchors"]]
+            self.assertTrue(set(new_ids).isdisjoint(blocked))
+            kept = m["cases"][0]["path"]
+            self.assertEqual(files(root / kept), files(dest / kept))
+            with patch(
+                "dinoexp.multicar_collection.capture_attempt", wraps=capture_attempt
+            ) as capture:
+                self.assertTrue(
+                    collect(
+                        dest,
+                        copied["config"],
+                        True,
+                        copied["preflight"],
+                        boxes,
+                        API,
+                        self.w,
+                        resume=True,
+                    )["complete"]
+                )
+                self.assertEqual(
+                    {call.args[4]["scene_id"] for call in capture.call_args_list}, {"scene_00"}
+                )
+            self.assertTrue(validate(dest)["complete"])
+            self.assertEqual(files(root), before)
+            self.assertEqual(files(root / kept), files(dest / kept))
+            with self.assertRaisesRegex(ValueError, "new separate"):
+                prepare(root, dest, m, state, poses, boxes, 3)
+            with self.assertRaisesRegex(ValueError, "cannot place"):
+                replace_sites(m, poses, boxes, set(range(len(poses))))
+            # Partial review must still reject even a single corrupted accepted image.
+            next((root / kept / "rgb").glob("*.png")).write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "files changed"):
+                preview(root, allow_partial=True)

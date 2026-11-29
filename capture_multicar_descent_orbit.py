@@ -28,7 +28,14 @@ def main(argv=None):
     p.add_argument(
         "--resume", action="store_true", help="continue only an existing matching capture"
     )
+    p.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="audit or preview accepted scenes in a sealed incomplete collection",
+    )
     args = p.parse_args(argv)
+    if args.allow_partial and args.stage not in ("validate", "preview"):
+        p.error("--allow-partial requires validate or preview")
     if args.resume and args.stage != "capture":
         p.error("--resume requires --stage capture")
     root = args.output or ROOT / "data" / (
@@ -37,12 +44,16 @@ def main(argv=None):
     if args.stage == "validate":
         from dinoexp.multicar_collection import validate
 
-        print(json.dumps(validate(root), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                validate(root, allow_partial=args.allow_partial), ensure_ascii=False, indent=2
+            )
+        )
         return
     if args.stage == "preview":
         from dinoexp.multicar_preview import preview
 
-        print(preview(root))
+        print(preview(root, allow_partial=args.allow_partial))
         return
     c = read_json(args.config)
     plan = dry_plan(c, args.pilot)

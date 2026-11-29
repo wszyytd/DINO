@@ -27,6 +27,7 @@ from .search_episodes import check_pair, digest, instance_labels, json_rows, pix
 
 
 SOURCES = (
+    "recover_multicar_descent_orbit.py",
     "capture_multicar_descent_orbit.py",
     "dinoexp/multicar_capture.py",
     "dinoexp/multicar_collection.py",
@@ -45,6 +46,24 @@ SOURCES = (
 
 def sources():
     return {k: sha256((REPO / k).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for k in SOURCES}
+
+
+def compatible_sources(recorded):
+    current = sources()
+    if recorded == current:
+        return True
+    # 4257ed2 used the same camera, geometry, quality and calibration implementation.
+    updated = {
+        "capture_multicar_descent_orbit.py",
+        "recover_multicar_descent_orbit.py",
+        "dinoexp/multicar_collection.py",
+        "dinoexp/multicar_preview.py",
+    }
+    return digest(
+        recorded
+    ) == "7eb45e32ef99501cc76bfe9ee0b2d86bd81f168ef4e64ab0ee7bdce581adeb30" and all(
+        recorded.get(k) == v for k, v in current.items() if k not in updated
+    )
 
 
 def files(path):
@@ -217,7 +236,7 @@ def check_state(root, m, c, pilot):
         or m["config"] != c
         or m["config_sha256"] != digest(c)
         or m["pilot"] != pilot
-        or m["sources"] != sources()
+        or not compatible_sources(m["sources"])
     ):
         raise ValueError("dataset schema, mode, code or configuration changed")
     groups = m["preflight"]["backgrounds"]
@@ -300,12 +319,17 @@ def root_hashes(root):
     }
 
 
-def validate(root):
+def validate(root, *, allow_partial=False):
     root = Path(root)
     m = read_json(root / "dataset_manifest.json")
     check_state(root, m, m["config"], m["pilot"])
     result = audit(root, m)
-    if not result["complete"] or m["status"] != "complete":
+    expected = "complete" if result["complete"] else "incomplete"
+    if m["status"] != expected or any(
+        a["status"] == "running" for s in m["slots"] for a in s["attempts"]
+    ):
+        raise ValueError("capture status and committed attempts disagree")
+    if not result["complete"] and not allow_partial:
         raise ValueError(f"incomplete dataset: {result['accepted']}/{result['requested']} accepted")
     if not equivalent(result, read_json(root / "validation.json")):
         raise ValueError("validation report differs from recounted files")
@@ -382,6 +406,8 @@ def collect(root, c, pilot, state, boxes, carla, world, resume=False):
             )
             atomic_json(root / "splits.json", {g["group"]: g["split"] for g in groups})
             atomic_json(manifest, m)
+        slot_order = {s["scene_id"]: i for i, s in enumerate(m["slots"])}
+        current_sources = sources()
         for slot, g, mix in zip(m["slots"], state["backgrounds"], mixtures(c, pilot), strict=True):
             attempts = slot["attempts"]
             if attempts and attempts[-1]["status"] == "accepted":
@@ -393,6 +419,8 @@ def collect(root, c, pilot, state, boxes, carla, world, resume=False):
                 preflight(world, c["map"])
                 case = make_case(c, mix, g, len(attempts) + 1)
                 a = dict(status="running", case=case)
+                if m["sources"] != current_sources:
+                    a["sources"] = current_sources
                 attempts.append(a)
                 atomic_json(manifest, m)
                 print(f"[capture] {case['path']} ({case['mixture']})", flush=True)
@@ -425,6 +453,7 @@ def collect(root, c, pilot, state, boxes, carla, world, resume=False):
                 a.update(status="accepted", files=files(root / case["path"]))
                 prior_hashes.update(captured_hashes)
                 m["cases"].append(case)
+                m["cases"].sort(key=lambda saved: slot_order[saved["scene_id"]])
                 atomic_json(manifest, m)
                 break
         result = audit(root, m)
