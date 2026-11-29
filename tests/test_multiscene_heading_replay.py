@@ -149,3 +149,44 @@ class MultisceneHeadingTests(unittest.TestCase):
         self.assertEqual((s["balanced_before"], s["balanced_after"]), (.75, .5))
         self.assertEqual((s["wrong_car"], s["no_match"], s["margin_delta_n"]), (0, 1, 2))
         self.assertIsNone(paired([("B", yes, yes)])["balanced_after"])
+
+    def test_fixed_writer_crossed_readout_matches_manual_candidate_scores(self):
+        from dinoexp.identity_pair_report import report
+        from dinoexp.identity_pairs import CONDITIONS, add_crossed, describe, fixed_gallery_pairs, stats
+
+        route = route_fixture()
+        writes, probes = route_inputs(route)
+        torch.manual_seed(17)
+        torch.set_num_threads(1)
+        features = tuple({k: (torch.randn(4, 12), torch.ones(4, dtype=torch.bool)) for k in keys}
+                         for keys in (writes, probes))
+        models = {w: EvidenceMatcher(dim=12, heads=3).eval() for w in ("experiment7", "epoch100")}
+        angles = {k: s["azimuth"] for k, s in route["samples"].items()}
+        rows = [dict(scene="test", query=q, car=q[0], conditions={}) for q in probes]
+        for label, model in zip(("7", "100"), models.values(), strict=True):
+            base, _ = compare_route(model, route, features, angles)
+            final = [r for r in base if r["step"] == 2]
+            for row, saved in zip(rows, final, strict=True):
+                for name, (policy, _) in CONDITIONS.items():
+                    s = saved["scores"][policy]["unlimited"]
+                    gallery = [dict(p, gap=p["angle_gap"], boundary=route["samples"][p["sample"]]["boundary"])
+                               for p in s["selected"]]
+                    c = row["conditions"].setdefault(name, dict(gallery=gallery, scores={}))
+                    c["scores"][f"{label}/{label}"] = describe(s["logits"])
+        err = add_crossed(models, route, features, rows)
+        self.assertLess(max(err.values()), 1e-5)
+        w, r = models.values()
+        for row in rows:
+            c = row["conditions"]["clean"]
+            o, mask = [torch.stack(t)[None] for t in zip(*(features[0][p["sample"]] for p in c["gallery"]), strict=True)]
+            q, valid = features[1][row["query"]]
+            direct = r.score(q[None], valid[None], w.update(o, mask))[0]
+            expected = c["scores"]["7/100"]
+            torch.testing.assert_close(direct, torch.tensor([expected[k] for k in ("A", "B", "null")]))
+        self.assertEqual(len(fixed_gallery_pairs(rows)), 2)
+        for row in rows:
+            row.update(clean17=True, new12=True)
+        groups = {g: {c: {w: stats(rows, c, w) for w in rows[0]["conditions"][c]["scores"]}}
+                  for g, c in (("干净17", "clean"), ("新增12", "true"))}
+        summary = dict(groups=groups, fixed_clean_pairs=fixed_gallery_pairs(rows), transitions={})
+        self.assertIn("固定同一批槽", report(rows, summary, {}))

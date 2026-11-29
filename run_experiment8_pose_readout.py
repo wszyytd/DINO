@@ -9,6 +9,28 @@ from dinoexp.region_ab_data import read_json, sha, write_json
 from run_experiment8_multiscene_heading import SCENES, SEED
 
 
+def load_identities(old, device, backbone):
+    from dinoexp.multiscene_pose_readout import WEIGHTS
+    from run_experiment8_followup import load_writer
+
+    models = {}
+    for name in WEIGHTS:
+        record = old["checkpoints"][name]
+        path = Path(record["path"])
+        config_dir = (path.parent.parent if name == "experiment7"
+                      else Path(old["location64_baseline"]) / "foreground")
+        config = read_json(config_dir / "summary.json")
+        if (sha(path) != record["sha256"] or config["plan_sha256"] != record["plan_sha256"]
+                or config["teacher_sha256"] != old["teacher_sha256"] or config["backbone_sha256"] != backbone):
+            raise ValueError(f"{name}: checkpoint or training provenance differs from the archived run")
+        epoch = record["epochs"] if name == "epoch100" else None
+        model = load_writer(path.parent, config, SEED, device, epoch=epoch)
+        if (model.config["mode"], model.slots, model.dim) != ("memory", 8, 256):
+            raise ValueError(f"{name}: expected ordinary memory with 8 slots of dimension 256")
+        models[name] = model.requires_grad_(False)
+    return models
+
+
 def run(args):
     import torch
     from dinoexp.multiscene_heading_replay import NEAR, encode_route
@@ -60,7 +82,6 @@ def run(args):
         return output
 
     from dinoexp.memory_retention_eval import frozen_runtime
-    from run_experiment8_followup import load_writer
 
     data = args.data or Path(old["data"])
     if sha(data / "dataset_manifest.json") != old["dataset_sha256"]:
@@ -70,21 +91,7 @@ def run(args):
     runtime, feature_source, backbone = frozen_runtime(args)
     if (feature_source["teacher_sha256"], backbone) != (old["teacher_sha256"], old["backbone_sha256"]):
         raise ValueError("frozen encoder differs from the archived run")
-    models = {}
-    for name in WEIGHTS:
-        record = old["checkpoints"][name]
-        path = Path(record["path"])
-        config_dir = (path.parent.parent if name == "experiment7"
-                      else Path(old["location64_baseline"]) / "foreground")
-        config = read_json(config_dir / "summary.json")
-        if (sha(path) != record["sha256"] or config["plan_sha256"] != record["plan_sha256"]
-                or config["teacher_sha256"] != old["teacher_sha256"] or config["backbone_sha256"] != backbone):
-            raise ValueError(f"{name}: checkpoint or training provenance differs from the archived run")
-        epoch = record["epochs"] if name == "epoch100" else None
-        model = load_writer(path.parent, config, SEED, runtime.device, epoch=epoch)
-        if (model.config["mode"], model.slots, model.dim) != ("memory", 8, 256):
-            raise ValueError(f"{name}: expected ordinary memory with 8 slots of dimension 256")
-        models[name] = model.requires_grad_(False)
+    models = load_identities(old, runtime.device, backbone)
     results = {name: [] for name in WEIGHTS}
     info["control_max_abs_logit_delta"] = {}
     for route in routes:
