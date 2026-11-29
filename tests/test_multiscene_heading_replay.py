@@ -1,0 +1,103 @@
+import importlib.util
+import unittest
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+if not importlib.util.find_spec("torch"):
+    raise unittest.SkipTest("requires PyTorch")
+
+import torch
+
+from dinoexp.evidence_memory import EvidenceMatcher
+from dinoexp.multiscene_heading_replay import METHODS, compare_route, route_inputs, summarize_scores
+from dinoexp.region_ab_data import sha, write_json
+from run_experiment8_multiscene_heading import SCENES, VARIANT, experiment7_plan, verify_experiment7
+
+
+def route_fixture():
+    samples = {}
+    for uid in ("A", "B"):
+        for kind, angle, boundary in (
+            ("first", 0., False), ("second", 175., uid == "B"),
+            ("front", 4., False), ("rear", 179., False),
+        ):
+            key = f"{uid}_{kind}"
+            samples[key] = dict(identity=uid, boundary=boundary, azimuth=angle, rgb_sha256=kind)
+    def observations(kind, probe):
+        return {uid: dict(sample=f"{uid}_{kind}", independent=f"{uid}_{probe}") for uid in ("A", "B")}
+    return dict(id="test", scene="test", identities=["A", "B"], samples=samples, steps=[
+        dict(step=0, frame="0", writes=observations("first", "front")),
+        dict(step=1, frame="1", writes=observations("second", "rear")),
+        dict(step=2, frame="0", writes={}),
+    ])
+
+
+class MultisceneHeadingTests(unittest.TestCase):
+    def test_same_queries_with_skip_and_without_coverage_for_recursive_slots(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(7)
+        route = route_fixture()
+        write_keys, probes = route_inputs(route)
+        self.assertEqual(probes, ["A_front", "B_front", "A_rear", "B_rear"])
+        model = EvidenceMatcher(dim=12, heads=3).eval()
+        observations = {key: (torch.randn(4, 12), torch.ones(4, dtype=torch.bool)) for key in write_keys}
+        queries = {key: (torch.randn(6, 12), torch.ones(6, dtype=torch.bool)) for key in probes}
+        angles = {key: s["azimuth"] for key, s in route["samples"].items()}
+        rows, events = compare_route(model, route, (observations, queries), angles)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(list(rows[0]["scores"]["all"]), list(METHODS))
+        late = next(r for r in rows if r["step"] == 2 and r["query"] == "B_rear")
+        self.assertEqual(late["scores"]["all"]["keep_older"]["bank_gaps"], [4., 4.])
+        self.assertEqual(late["scores"]["skip_boundary"]["keep_older"]["bank_gaps"], [4., 179.])
+        recursive = late["scores"]["skip_boundary"]["recurrent"]
+        self.assertIsNone(recursive["bank_gaps"])
+        self.assertEqual(recursive["history_gaps"], [4., 179.])
+        self.assertEqual(events[-1]["admitted"]["all"], [])
+        self.assertEqual(events[-1]["banks"], events[-2]["banks"])
+        stat = summarize_scores(rows)
+        self.assertEqual(stat["all"]["keep_older"]["final"]["both_have_near"], 4)
+        self.assertEqual(stat["skip_boundary"]["keep_older"]["final"]["both_have_near"], 2)
+        self.assertIsNone(stat["all"]["recurrent"]["final"]["both_have_near"])
+
+    def test_probe_is_from_a_different_rgb(self):
+        route = route_fixture()
+        route["samples"]["A_front"]["rgb_sha256"] = "first"
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            route_inputs(route)
+
+    def test_training_plan_requires_the_recorded_hash(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            copy, original = folder / "plan.json", folder / "original.json"
+            write_json(copy, {"kind": "test"})
+            original.write_text('{"kind":"test"}', encoding="utf-8")
+            self.assertEqual(experiment7_plan(folder, sha(original), original), {"kind": "test"})
+            write_json(copy, {"kind": "another"})
+            with self.assertRaisesRegex(ValueError, "differs"):
+                experiment7_plan(folder, sha(original), original)
+            with self.assertRaisesRegex(ValueError, "recorded"):
+                experiment7_plan(folder, "wrong", original)
+
+    def test_checkpoint_provenance_rejects_changed_capture_split(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            plan, summary = folder / "plan.json", folder / "summary.json"
+            capture = {key: ("train", "train_background") for key in (f"train_{i}" for i in range(8))}
+            capture.update({key: ("val", "val_background") for key in SCENES})
+            routes = []
+            for scene, (split, group) in capture.items():
+                route = route_fixture()
+                route.update(id=scene, scene=scene, split=split, group=group)
+                for sample in route["samples"].values():
+                    sample["rgb_sha256"] += f"/{scene}"
+                routes.append(route)
+            write_json(plan, dict(kind="memory_retention_plan_v1", dataset_sha256="dataset", routes=routes))
+            write_json(summary, dict(kind="memory_replay_training_v1", status="complete", crop_mode="foreground",
+                                     dataset_sha256="dataset", plan_sha256=sha(plan), results={VARIANT: {}},
+                                     source_checkpoints={"7": "source"}))
+            (folder / VARIANT).mkdir()
+            (folder / VARIANT / "last.pt").write_text("test artifact", encoding="utf-8")
+            self.assertEqual(verify_experiment7(folder, plan, "dataset", capture)["status"], "complete")
+            capture[sorted(SCENES)[0]] = ("val", "changed_background")
+            with self.assertRaisesRegex(ValueError, "original eight"):
+                verify_experiment7(folder, plan, "dataset", capture)

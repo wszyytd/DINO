@@ -310,3 +310,16 @@ python -u run_experiment8_heading_replay.py --heading out/experiment8_view_headi
 两种腾位都把新原型和四份旧原型一起比较。如果选中要移除的是新原型，本次记为拒收。真实方位还用于统计每道题的两辆候选车能否各找一份 25° 以内的近图。
 
 结果写到 `out/experiment8_heading_replay_*`。`report.md` 包含四方向身份结果、晚到车尾和末步方向覆盖，并列出两种腾位规则判定不同的末步题。`writes.json` 记录每步写入后的图库及近图覆盖变化。`questions.json` 保存每道题的选图、路由所用角差、真实角差和 Reader 原始分。`headings.json` 记录这次用朝向头重新计算的预测角。
+
+#### 三条留出的 CARLA 往返路线
+
+```bash
+python -u run_experiment8_multiscene_heading.py \
+  --heading out/experiment8_view_heading_mj9xvonn/last.pt
+```
+
+主评使用实验七的 `foreground/replay_prepost-s7/last.pt`。默认按归档目录名从新到旧检查 `out/foreground_memory_*/foreground`。可用 `--experiment7 <运行目录>/foreground` 指定。入口核对完整训练记录、数据和计划摘要、8 条训练与 3 条留出路线、裁图模式和权重元数据。若保存的计划副本字节与源文件不同，入口可用原计划校验摘要并核对两份内容。可用 `--experiment7-plan <原计划文件>` 指定原计划。找不到已核验的权重时会报错。
+
+在 `scene_04_00`、`scene_05_00` 和 `scene_05_01`，实验七主权重与实验八第 100 轮共享同一批冻结特征、预测朝向和路线外独立查询。所有组合沿同一时间轴在写入后查询；重复返回同一张图时保留这一查询步。每套权重对比四格保留较早、四格删夹心、递归 8 槽和全存。每种方法分别允许所有合格裁图写入，或跳过被标记为触边的单车裁图。全部组合沿用冻结的模型，无需重新训练或采集。
+
+结果写入 `out/experiment8_multiscene_heading_*`。`report.md` 分未截边写入、截边写入和未截边查询报朝向误差。近图覆盖用真实角差 ≤25° 统计，区分曾放行写入、当前图库里有近图，以及实际读到近图。递归组只报告曾放行的历史近图，因为没有可单独索引的原型。逐图朝向见 `headings.json`，每条路线的身份分数与腾位分别保存在各场景子目录。
