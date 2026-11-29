@@ -43,12 +43,15 @@ def foreground_keys(tokens, weights):
     return dict(foreground_mean=normalize(key, dim=0), foreground_grid=normalize(cells, dim=-1))
 
 
-def keys_from_sample(runtime, root, sample, raw):
+def sample_patch_weights(runtime, root, sample):
     # The paired open_crop call has validated this mask against the experiment plan.
     with Image.open(checked_path(root, sample["mask"]["path"])) as image:
         mask = image.crop(sample["bbox"]).convert("L").point(lambda p: 255 if p else 0)
-    weights = runtime.tensor(foreground_patch_weights(mask, runtime.cfg["image_size"]))
-    return foreground_keys(raw[-1], weights)
+    return runtime.tensor(foreground_patch_weights(mask, runtime.cfg["image_size"]))
+
+
+def keys_from_sample(runtime, root, sample, raw):
+    return foreground_keys(raw[-1], sample_patch_weights(runtime, root, sample))
 
 
 def spatial_cosines(probes, bank, fallback):

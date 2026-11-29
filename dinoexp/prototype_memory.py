@@ -189,10 +189,15 @@ def read_banks(model, banks, reference, valid, query_keys):
         slots.append(torch.stack([view.slots for view in selected]))
         histories.append([dict(camera=view.camera, first_camera=view.first_camera, images=view.count, similarity=sim)
                           for view, sim in zip(selected, values.tolist(), strict=True)])
-    state = model.initial_state(len(query_keys), len(banks), reference.device, reference.dtype)
+    logits = score_selected(model, reference, valid, slots)
+    return logits, list(zip(*histories, strict=True))
+
+
+def score_selected(model, reference, valid, slots):
+    state = model.initial_state(len(reference), len(slots), reference.device, reference.dtype)
     state["seen"].fill_(True)
     state["slots"] = torch.stack(slots, dim=1)
-    return model.score(reference, valid, state), list(zip(*histories, strict=True))
+    return model.score(reference, valid, state)
 
 
 @torch.inference_mode()
