@@ -1,0 +1,167 @@
+{
+  "schema": "multicar_descent_orbit_v1",
+  "map": "Town10HD_Opt",
+  "version": "0.10.0",
+  "seed": 20261129,
+  "vehicle_count": 4,
+  "blueprints": {
+    "charger": "vehicle.dodge.charger",
+    "police": "vehicle.dodgecop.charger",
+    "mkz": "vehicle.lincoln.mkz",
+    "patrol": "vehicle.nissan.patrol",
+    "mini": "vehicle.mini.cooper"
+  },
+  "scenes": [
+    {
+      "split": "train",
+      "name": "ivory-chargers",
+      "cars": [
+        ["charger", 235],
+        ["police", 235],
+        ["mkz", 235],
+        ["patrol", 210]
+      ]
+    },
+    {
+      "split": "val",
+      "name": "smoke-minis",
+      "cars": [
+        ["mini", 180],
+        ["mini", 205],
+        ["patrol", 180],
+        ["charger", 205]
+      ]
+    },
+    {
+      "split": "train",
+      "name": "graphite-lincolns",
+      "cars": [
+        ["mkz", 30],
+        ["mkz", 48],
+        ["mini", 30],
+        ["charger", 48]
+      ]
+    },
+    {
+      "split": "train",
+      "name": "silver-patrols",
+      "cars": [
+        ["patrol", 180],
+        ["patrol", 205],
+        ["charger", 180],
+        ["mkz", 205]
+      ]
+    },
+    {
+      "split": "train",
+      "name": "pale-minis",
+      "cars": [
+        ["mini", 235],
+        ["mini", 210],
+        ["mkz", 235],
+        ["police", 210]
+      ]
+    },
+    {
+      "split": "train",
+      "name": "dark-chargers",
+      "cars": [
+        ["charger", 24],
+        ["charger", 42],
+        ["patrol", 24],
+        ["mini", 42]
+      ]
+    },
+    {
+      "split": "train",
+      "name": "silver-lincolns",
+      "cars": [
+        ["mkz", 165],
+        ["mkz", 190],
+        ["charger", 165],
+        ["patrol", 190]
+      ]
+    },
+    {
+      "split": "val",
+      "name": "pearl-chargers",
+      "cars": [
+        ["charger", 245],
+        ["police", 245],
+        ["mini", 245],
+        ["mkz", 218]
+      ]
+    }
+  ],
+  "capture": {
+    "host": "127.0.0.1",
+    "port": 2000,
+    "timeout": 15,
+    "width": 1024,
+    "height": 768,
+    "fov": 70,
+    "settle_ticks": 40,
+    "warmup_ticks": 4,
+    "fixed_delta": 0.05,
+    "height_m": 22,
+    "lens_attributes": {
+      "lens_k": 0,
+      "lens_kcube": 0
+    },
+    "camera_attributes": {
+      "exposure_mode": "histogram",
+      "gamma": 2.2,
+      "motion_blur_intensity": 0
+    },
+    "weather": {
+      "sun_altitude_angle": 60,
+      "sun_azimuth_angle": 30,
+      "cloudiness": 10,
+      "precipitation": 0,
+      "wetness": 0,
+      "fog_density": 0
+    }
+  },
+  "layout": {
+    "spacing_m": 7,
+    "jitter_m": 0.45,
+    "min_gap_m": 0.65,
+    "max_tilt_deg": 9,
+    "max_height_drift_m": 1.1,
+    "min_background_distance_m": 60,
+    "max_attempts": 6,
+    "alternate_radius_m": 16,
+    "camera_clearance_m": 0.6
+  },
+  "path": {
+    "descent_heights_m": [
+      22,
+      19.5,
+      17,
+      14.5,
+      12.5,
+      10.5,
+      9.2
+    ],
+    "orbit_height_m": 8.5,
+    "min_radius_m": 13.5,
+    "max_radius_m": 21,
+    "steps": 18,
+    "probe_height_offset_m": 0.8,
+    "probe_radius_offset_m": 0.6,
+    "frame_margin": 0.045
+  },
+  "quality": {
+    "min_pixels": {
+      "descent": 4800,
+      "orbit": 6000,
+      "probe": 6000
+    },
+    "min_fill": 0.55,
+    "severe_fill": 0.22,
+    "severe_in_frame": 0.65,
+    "min_clean_fraction": 0.65,
+    "max_clean_gap_deg": 65,
+    "max_probe_gap_deg": 30
+  }
+}
