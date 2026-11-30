@@ -1,0 +1,47 @@
+# 实验八 · 固定原型的身份读出对照
+
+用同一张查询和每辆候选车的一张固定原型，比较七行得分。只读取已采数据和冻结权重，输出写入新目录。
+
+## 服务器运行
+
+在已有实验七环境和原始数据所在的服务器执行。第一条 Python 命令会检查两组的原始 RGB、掩膜、紧框和哈希。正式推理也会执行这些检查。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate dino-probe &&
+python -u run_experiment8_readout_benchmark.py --plan-only --verify-assets &&
+python -m pip install "openvino==2025.4.1" &&
+python -u run_experiment8_readout_benchmark.py --device cuda:0 --download-osnet
+```
+
+应分别打印 `street17: 17 queries, 2 candidates` 和 `scene07: 70 queries, 4 candidates`。已有官方 ONNX 时可用 `--osnet /绝对路径/osnet_ain_x1_0_vehicle_reid.onnx`。默认缓存到 `models/vehicle-reid-0001/`，只在显式指定 `--download-osnet` 且文件缺失时下载，核验 SHA-256 后使用。OpenVINO 在服务器 CPU 上以 FP32 执行，DINOv2 和原配 Writer/Reader 使用指定 CUDA 设备。现有模型通过之前实验所用的权重路径与哈希加载。
+
+只核对选图时可运行 `python run_experiment8_readout_benchmark.py --plan-only`。这一步使用旧街景标注和正式归档，并重验四车场景的原始实例标注。若本机街景图片只同步了零字节占位文件，可用此模式查看题单。加 `--output 新目录` 可保存计划。原图挪到了其他位置时用 `--street-data` 或 `--multicar-data` 指定对应数据集的根目录。
+
+## 两组固定题目
+
+- **street17** 来自 `experiment8_identity_pairs_4y_n1y28/pairs.json` 中的 `clean17` 行，使用 `conditions.clean`，对应路线末步、全存库、跳过截边写入、真值方位选图。两个原型角差都在 25° 以内。A 普通车 11 题，B 警车 6 题。本组复用同一条件下正式归档的原配 Writer/Reader 三个 logits，分别来自 `7/7` 和 `100/100`。含 Null 的对照应恢复实验七 A 3/11、B 6/6 和第 100 轮 A 11/11、B 0/6。
+- **scene07** 使用 `multicar_descent_orbit_v1` 中 `val/scene_07` 的 18 张留出 probe 原图，共有 A 警车 18、B Lincoln 18、C 普通 Charger 16、D Mini 18 份 clean 单车查询。每题分别在 A/B/C/D 的全部 clean 下降和环绕写入中，选与查询真实车身方位角圆周距离最小的一张。角差相等时取先到的帧。每辆车的原型独立由原配 Writer 从空状态编码。每个打分器都用同一顺序的 A/B/C/D 候选。
+- 两组按各自的身份等权计算 macro recall。四车场景内多个裁剪共享同一张 probe 原图，适合做逐题配对分析。
+
+## 打分和裁图
+
+| 名称 | 输入与分数 |
+|---|---|
+| `experiment7`、`epoch100` | 原配 Writer 加 Reader，沿用正式黑底前景裁剪和特征管线。记录各车及 Null 原始 logits，分别做闭集和允许 Null 的决定。 |
+| `osnet_foreground`、`osnet_tight` | 共用实例掩膜的最小外接矩形。前者把掩膜外像素置黑，后者保留原图背景。 |
+| `osnet_loose` | 保留原图背景，按紧框的宽、高每边外扩 15%，在图像边缘截住。 |
+| `dino_mean`、`dino_grid` | 冻结 DINOv2 ViT-B/14 最后一层 patch 特征，使用与 Reader 相同的黑底裁剪。对前景面积加权平均再做余弦，或在前景矩形的 4×4 网格中按双方共同非空格平均对应格余弦。没有共同非空格时回退到全前景均值余弦。 |
+
+OSNet 使用 OpenVINO 直接载入 Open Model Zoo 发布的原始 ONNX。输入为 RGB 像素值 0–255，Pillow 双线性缩放至 208×208，转成 float32 NCHW。512 维输出做 L2 归一化，两图取点积。原始 ONNX 和转换后的 BGR IR 使用不同的通道约定。模型下载地址、哈希和转换参数均可对照官方清单。[模型卡](https://docs.openvino.ai/2023.3/omz_models_model_vehicle_reid_0001.html) · [官方发布清单](https://github.com/openvinotoolkit/open_model_zoo/blob/master/models/public/vehicle-reid-0001/model.yml)
+
+## 如何看结果
+
+完成后终端打印 `out/experiment8_readout_benchmark_*/report.md`。每次自动创建新目录，也可用 `--output` 指定尚不存在的路径。
+
+- `report.md` 分组列出各车答对数、分母、macro recall、混淆矩阵和相对两套原配 Reader 的改对/改错数。四车另列 A→C、C→A 的混淆。矩阵行为真车，列为预测。余弦打分器只参加闭集比较，Reader 的额外 Null 结果单列。本轮只有已知身份查询，Null 计为错误。
+- `street17_questions.json` 和 `scene07_questions.json` 每题一行记录（JSON 数组），包含真车、候选原型和角差、各打分器原始分数、各模式的预测。`plan.json` 提供原始图、掩膜及其哈希、裁剪范围与候选顺序，可按查询 ID 复查。
+- `summary.json` 的 `vs_reader` 分别列出相对实验七和第 100 轮答对情况发生变化的查询 ID。`corrected` 为由错改对，`broken` 为由对改错。每次比较使用同一题、同一组候选和同一 Null 口径。
+- `run.json` 记录运行状态、数据与模型摘要、设备和版本。正式结果以 `status=complete` 为准。
