@@ -1,0 +1,88 @@
+"""Pixel tests for CARLA v2. Unconfirmed pixels never enter an encoder mask."""
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+
+def difference(a, b):
+    if a.shape != b.shape or a.ndim != 3 or a.shape[-1] != 3:
+        raise ValueError("expected aligned RGB images")
+    if a.dtype != np.uint8 or b.dtype != np.uint8:
+        raise ValueError("expected uint8 RGB")
+    return np.abs(a.astype(np.int16) - b.astype(np.int16)).max(axis=2)
+
+
+def visibility(full, empty, restored, empty_repeat, mask, cfg):
+    """Same camera, fixed actors and weather. Compare both counterfactual captures."""
+    if mask.shape != full.shape[:2] or mask.dtype != bool:
+        raise ValueError("invalid instance mask")
+    signal = np.minimum(difference(full, empty), difference(restored, empty_repeat))
+    noise = np.maximum(difference(full, restored), difference(empty, empty_repeat))
+    outside = ~mask
+    if not mask.any() or outside.sum() < cfg["min_background_pixels"]:
+        return np.zeros_like(mask), {"status": "inconclusive", "reason": "too few control pixels"}
+    bg_drift = float(np.percentile(signal[outside], 95))
+    repeat_noise = float(np.percentile(noise[mask], 95))
+    threshold = max(cfg["delta_floor"], bg_drift + 2)
+    confirmed = mask & (noise <= cfg["max_control_p95"]) & (signal > noise + threshold)
+    unknown = 1 - float(confirmed.sum() / mask.sum())
+    stable = max(bg_drift, repeat_noise) <= cfg["max_control_p95"]
+    status = "inconclusive"
+    if stable:
+        status = "rejected" if unknown > cfg["max_unconfirmed_fraction"] else "passed"
+    return confirmed if stable else np.zeros_like(mask), dict(
+        status=status,
+        raw_pixels=int(mask.sum()),
+        supported_pixels=int(confirmed.sum()),
+        unconfirmed_fraction=unknown,
+        background_p95=bg_drift,
+        repeat_p95=repeat_noise,
+        min_delta=threshold,
+    )
+
+
+def paint_response(samples, cfg):
+    masks = [samples[k][1] for k in ("white", "white_repeat", "red", "blue")]
+    overlap = np.logical_and.reduce(masks)
+    n = int(overlap.sum())
+    iou = n / max(1, int(np.logical_or.reduce(masks).sum()))
+    result = dict(overlap_pixels=n, iou=iou, status="unverified")
+    if n < cfg["min_overlap_pixels"] or iou < cfg["min_iou"]:
+        return result
+
+    def chroma(label, channel):
+        rgb = samples[label][0][overlap].astype(float)
+        return rgb[:, channel] - (rgb[:, (channel + 1) % 3] + rgb[:, (channel + 2) % 3]) / 2
+
+    change = difference(samples["white"][0], samples["white_repeat"][0])
+    control = float((change[overlap] > cfg["min_chroma_gain"]).mean())
+    result["control_fraction"] = control
+    if control > cfg["max_control_fraction"]:
+        return result
+    response = []
+    for label, channel in (("red", 0), ("blue", 2)):
+        gain = chroma(label, channel) - chroma("white", channel)
+        ratio = float((gain > cfg["min_chroma_gain"]).mean())
+        result[label + "_fraction"] = ratio
+        response.append(ratio)
+    if min(response) >= cfg["min_fraction"]:
+        result["status"] = "verified"
+    elif max(response) <= cfg["max_control_fraction"]:
+        result["status"] = "no_measured_response"
+    return result
+
+
+def contact_sheet(path, tiles, width=260):
+    """tiles = [(caption, RGB array / PIL image), ...]. Use ASCII for headless Linux."""
+    cols = min(4, len(tiles))
+    canvas = Image.new(
+        "RGB", (cols * width, ((len(tiles) + cols - 1) // cols) * (width + 25)), "white"
+    )
+    draw = ImageDraw.Draw(canvas)
+    for i, (label, image) in enumerate(tiles):
+        thumb = Image.fromarray(image) if isinstance(image, np.ndarray) else image.copy()
+        thumb.thumbnail((width, width))
+        x, y = i % cols * width, i // cols * (width + 25)
+        canvas.paste(thumb.convert("RGB"), (x, y + 20))
+        draw.text((x + 3, y + 2), label, fill="black")
+    canvas.save(path)

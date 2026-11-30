@@ -1,0 +1,385 @@
+{
+  "schema": "multicar_descent_orbit_v2",
+  "version": "0.10.0",
+  "base_sensor_config": "configs/multicar_descent_orbit_v1.json",
+  "release_stage": "probe_then_review",
+  "seed": 20261130,
+  "resource_probe": {
+    "benchmark_map": "Town10HD_Opt",
+    "anchor_index": 21,
+    "angles": [
+      35,
+      145
+    ],
+    "paint_colors": {
+      "white": [
+        238,
+        238,
+        238
+      ],
+      "red": [
+        225,
+        25,
+        25
+      ],
+      "blue": [
+        25,
+        48,
+        220
+      ]
+    },
+    "min_overlap_pixels": 1600,
+    "min_iou": 0.97,
+    "min_fraction": 0.12,
+    "min_chroma_gain": 22,
+    "max_control_fraction": 0.04,
+    "component_names": [
+      "livery",
+      "decal",
+      "sticker",
+      "plate",
+      "accessory",
+      "attachment",
+      "trim",
+      "skin"
+    ]
+  },
+  "visibility": {
+    "delta_floor": 10,
+    "max_control_p95": 15,
+    "max_unconfirmed_fraction": 0.2,
+    "min_background_pixels": 1000
+  },
+  "regression": {
+    "scene": "scene_07",
+    "case": "attempts/scene_07/attempt_01",
+    "positive": [
+      [
+        "orbit_008",
+        "A"
+      ],
+      [
+        "probe_007",
+        "B"
+      ],
+      [
+        "probe_008",
+        "A"
+      ]
+    ],
+    "negative": [
+      [
+        "orbit_000",
+        "A"
+      ],
+      [
+        "orbit_000",
+        "B"
+      ],
+      [
+        "orbit_000",
+        "C"
+      ]
+    ],
+    "occluder_patches_xyxy": {
+      "orbit_008/A": [
+        756,
+        476,
+        777,
+        493
+      ],
+      "probe_007/B": [
+        329,
+        523,
+        342,
+        539
+      ],
+      "probe_008/A": [
+        719,
+        439,
+        738,
+        450
+      ]
+    },
+    "max_occluder_patch_acceptance": 0.05
+  },
+  "map_policy": "Enumerate installed maps; test background separation and view clearance on the loaded map before approving an anchor. Other installed maps remain unassessed.",
+  "palette": {
+    "ivory": [
+      236,
+      234,
+      221
+    ],
+    "blue": [
+      40,
+      86,
+      180
+    ],
+    "red": [
+      195,
+      38,
+      41
+    ],
+    "green": [
+      44,
+      129,
+      83
+    ],
+    "silver": [
+      160,
+      168,
+      181
+    ],
+    "ochre": [
+      202,
+      150,
+      50
+    ]
+  },
+  "weather": {
+    "overcast": {
+      "sun_altitude_angle": 38,
+      "sun_azimuth_angle": 145,
+      "cloudiness": 75
+    },
+    "side_sun": {
+      "sun_altitude_angle": 26,
+      "sun_azimuth_angle": 245,
+      "cloudiness": 20
+    },
+    "bright": {
+      "sun_altitude_angle": 65,
+      "sun_azimuth_angle": 42,
+      "cloudiness": 12
+    },
+    "val_light": {
+      "sun_altitude_angle": 32,
+      "sun_azimuth_angle": 305,
+      "cloudiness": 52
+    }
+  },
+  "scenes": [
+    {
+      "scene": "v2_01",
+      "split": "train",
+      "cars": 4,
+      "weather": "overcast",
+      "paint_family": "ivory",
+      "pilot": true
+    },
+    {
+      "scene": "v2_02",
+      "split": "train",
+      "cars": 4,
+      "weather": "side_sun",
+      "paint_family": "blue",
+      "pilot": false
+    },
+    {
+      "scene": "v2_03",
+      "split": "train",
+      "cars": 4,
+      "weather": "bright",
+      "paint_family": "red",
+      "pilot": false
+    },
+    {
+      "scene": "v2_04",
+      "split": "train",
+      "cars": 6,
+      "weather": "overcast",
+      "paint_family": "silver",
+      "pilot": false
+    },
+    {
+      "scene": "v2_05",
+      "split": "train",
+      "cars": 4,
+      "weather": "side_sun",
+      "paint_family": "ivory",
+      "pilot": false
+    },
+    {
+      "scene": "v2_06",
+      "split": "train",
+      "cars": 4,
+      "weather": "bright",
+      "paint_family": "blue",
+      "pilot": false
+    },
+    {
+      "scene": "v2_07",
+      "split": "train",
+      "cars": 4,
+      "weather": "overcast",
+      "paint_family": "red",
+      "pilot": false
+    },
+    {
+      "scene": "v2_08",
+      "split": "val",
+      "cars": 4,
+      "weather": "val_light",
+      "paint_family": "ochre",
+      "pilot": false
+    },
+    {
+      "scene": "v2_09",
+      "split": "val",
+      "cars": 6,
+      "weather": "val_light",
+      "paint_family": "green",
+      "pilot": true
+    },
+    {
+      "scene": "v2_10",
+      "split": "val",
+      "cars": 4,
+      "weather": "val_light",
+      "paint_family": "ochre",
+      "pilot": false
+    },
+    {
+      "scene": "v2_11",
+      "split": "val",
+      "cars": 4,
+      "weather": "val_light",
+      "paint_family": "green",
+      "pilot": false
+    },
+    {
+      "scene": "v2_12",
+      "split": "val",
+      "cars": 6,
+      "weather": "val_light",
+      "paint_family": "ochre",
+      "pilot": false
+    }
+  ],
+  "selection": {
+    "source": "rendered-verified-paint-and-reviewed-variant-pairs",
+    "requirements": [
+      "same paint different body",
+      "same family visible variant or confirmed paint contrast",
+      "visually distinct stable instance for same-model/same-color positives"
+    ],
+    "holdout": [
+      "background group including reference sites",
+      "at least one vehicle model family",
+      "paint combination",
+      "lighting"
+    ],
+    "min_background_spacing_m": 65
+  },
+  "path": {
+    "descent_heights_m": [
+      22,
+      19.5,
+      17,
+      14.5,
+      12.5,
+      10.5,
+      9.2
+    ],
+    "orbit_steps": 18,
+    "low_probe_steps": 18,
+    "low_probe_phase_deg": 10,
+    "high_probe_heights_m": [
+      20,
+      22,
+      19,
+      21,
+      20,
+      22,
+      19,
+      21
+    ],
+    "high_probe_radius_m": 5,
+    "high_probe_phase_deg": 22.5,
+    "reference_min_background_shift_m": 65,
+    "high_elevation_min_deg": 55
+  },
+  "assessment": {
+    "writes": [
+      "descent",
+      "orbit"
+    ],
+    "reads": [
+      "low_probe",
+      "high_probe",
+      "cross_ref",
+      "absent_ref",
+      "ambiguous_ref"
+    ],
+    "responses": [
+      "candidate_id",
+      "ABSENT",
+      "INSUFFICIENT"
+    ],
+    "presence_truth": [
+      "present",
+      "absent"
+    ],
+    "reference_identifiability": [
+      "unique",
+      "ambiguous",
+      "pending_review"
+    ],
+    "on_insufficient": "continue if budget remains; otherwise abstain",
+    "encoders": [
+      "osnet_foreground",
+      "dinov2_foreground_grid"
+    ],
+    "cache_key": [
+      "encoder_revision",
+      "preprocess_digest",
+      "rgb_sha256",
+      "mask_sha256"
+    ],
+    "memory_slots": 8,
+    "readouts": [
+      "max_cosine",
+      "nearest_3d",
+      "spherical_interpolation",
+      "slot_weights",
+      "feature_prediction"
+    ],
+    "cross_ref": {
+      "instance_continuity": "same live actor, persistent instance_uid, same exterior attributes",
+      "independent_capture": true,
+      "changes": [
+        "background",
+        "parking_pose",
+        "weather"
+      ],
+      "encoder_uses_only": "cropped RGB and pixel-verified foreground mask"
+    },
+    "target_absent": {
+      "min_per_validation_scene": 4,
+      "provenance": "independently rendered verified distinct donor not in candidate registry",
+      "hard_negatives": [
+        "same paint different body",
+        "same family different visible variant"
+      ],
+      "indistinguishable_donor": "review for ambiguous_ref"
+    },
+    "ambiguous_ref": {
+      "labels": [
+        "presence_truth",
+        "reference_identifiability",
+        "plausible_answers",
+        "review_reason"
+      ],
+      "admission": "manual inspection of the reference at evaluation resolution; defer pending rows"
+    },
+    "high_probe": {
+      "independent_camera_and_file": true,
+      "select_by_actual_body_elevation": true,
+      "write_protocols": [
+        "descent_then_orbit",
+        "orbit_only"
+      ],
+      "high_probe_never_written": true
+    }
+  }
+}
