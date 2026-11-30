@@ -1,0 +1,358 @@
+"""Run the three live gates, then the two approved scenes, in a dedicated CARLA 0.10.0 server."""
+
+import argparse
+from contextlib import contextmanager
+from html import escape
+import json
+from pathlib import Path
+import tempfile
+
+import numpy as np
+
+from capture_multicar_v2 import archive_inputs
+from dinoexp.core import pose_values
+from dinoexp.local_pairs import sha256
+from dinoexp.multiscene_capture import atomic_json, capture_lock, now, read_json
+from dinoexp.search_capture import preflight
+from dinoexp.v2_pilot_capture import fit_pair, scene_run, preview
+from dinoexp.search_episodes import json_rows
+from dinoexp.v2_pilot_sites import survey
+from dinoexp.v2_probe import banner_regression, describe, one_blueprint
+
+ROOT = Path(__file__).resolve().parent
+V2 = ROOT / "configs/multicar_descent_orbit_v2.json"
+PILOT = ROOT / "configs/multicar_v2_pilot_release.json"
+GATES = ("banner", "mine_survey", "paint")
+
+
+def map_name(world):
+    return world.get_map().name.rsplit("/", 1)[-1]
+
+
+def switch(client, name, timeout):
+    current = client.get_world()
+    preflight(current, map_name(current))
+    if map_name(current) == name:
+        return current
+    maps = [p for p in client.get_available_maps() if p.rsplit("/", 1)[-1] == name]
+    if len(maps) != 1:
+        raise ValueError(f"expected one installed map named {name}, got {maps}")
+    client.set_timeout(timeout)
+    world = client.load_world(maps[0])
+    preflight(world, name)
+    return world
+
+
+@contextmanager
+def restore_map(client, timeout):
+    original = client.get_world()
+    name = map_name(original)
+    preflight(original, name)
+    settings, weather = original.get_settings(), original.get_weather()
+    camera = original.get_spectator().get_transform()
+    try:
+        yield
+    finally:
+        # Map loads recreate the CARLA episode, including the original spectator.
+        world = switch(client, name, timeout)
+        world.apply_settings(settings)
+        world.set_weather(weather)
+        world.get_spectator().set_transform(camera)
+
+
+def color_score(views, rc):
+    masks = [m for _, m in views.values()]
+    common = np.logical_and.reduce(masks)
+    n = int(common.sum())
+    iou = n / max(1, int(np.logical_or.reduce(masks).sum()))
+    result = dict(status="measured", iou=iou, pixels=n, green=False, blue=False)
+    if iou < rc["min_iou"] or n < rc["min_overlap_pixels"]:
+        return result
+
+    def chroma(key, channel):
+        t = views[key][0][common].astype("float32")
+        return t[:, channel] - (t[:, (channel + 1) % 3] + t[:, (channel + 2) % 3]) * 0.5
+
+    for name, channel in (("green", 1), ("blue", 2)):
+        a, b = chroma("white", channel), chroma("white_repeat", channel)
+        control = np.abs(a - b)
+        delta = chroma(name, channel) - np.maximum(a, b)
+        fraction = float(np.mean(delta > np.maximum(rc["min_chroma_gain"], 2 * control)))
+        false = float(np.mean(control > rc["min_chroma_gain"]))
+        result[name + "_fraction"] = fraction
+        result[name + "_white_repeat_false_fraction"] = false
+        result[name] = fraction >= rc["min_fraction"] and false <= rc["max_control_fraction"]
+    return result
+
+
+def choose_paint(evidence, fleet):
+    if set(evidence) != set(fleet):
+        return None
+    for color in ("green", "blue"):
+        if all(
+            len(row.get("measurements", [])) == 2
+            and all(v.get(color) is True for v in row["measurements"])
+            for row in evidence.values()
+        ):
+            return color
+    return None
+
+
+def paint_gate(carla, world, cfg, spec, pilot, anchor, root):
+    probe = dict(
+        spec["resource_probe"],
+        paint_colors={k: pilot[k] for k in ("white", "green", "blue")},
+        component_names=[],
+    )
+    records = {}
+    for name, bp in pilot["fleet"].items():
+        directory = root / ("paint_" + name)
+        directory.mkdir()
+        attrs = describe(world.get_blueprint_library().find(bp))
+        records[name] = one_blueprint(
+            carla, world, cfg, probe, bp, attrs, directory, anchor, score=color_score
+        )
+        atomic_json(root / "paint.json", dict(passed=False, blueprints=records))
+    chosen = choose_paint(records, pilot["fleet"])
+    result = dict(
+        passed=bool(chosen),
+        chosen=chosen,
+        blueprints=records,
+        angles=probe["angles"],
+        requested_colors=probe["paint_colors"],
+        weather=cfg["weather"],
+        anchor=anchor,
+    )
+    atomic_json(root / "paint.json", result)
+    return result
+
+
+def released(gates):
+    return all(gates.get(name, {}).get("passed") is True for name in GATES)
+
+
+def page(root, log):
+    html = [
+        '<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>多车试采验收</title>',
+        "<style>body{max-width:1100px;margin:2rem auto;padding:0 1rem;font:16px/1.5 system-ui}img{max-width:100%;height:auto}section{border-top:1px solid #ccc;padding:1rem 0}summary{cursor:pointer}</style>",
+        "<h1>多车试采验收</h1>",
+        f"<p>{escape(log['status'])}</p>",
+    ]
+    for key in GATES:
+        value = log["gates"].get(key, {})
+        html.append(
+            f"<p>{key} · {escape(str(value.get('passed', 'pending')))} {escape(value.get('error', ''))}</p>"
+        )
+    if (root / "banner.json").exists():
+        html.append(
+            "<table><tr><th>横幅回归</th><th>预期</th><th>实测</th><th>横幅块保留</th></tr>"
+        )
+        for row in read_json(root / "banner.json")["cases"]:
+            qa = row["audit"]
+            fraction = qa.get("occluder_patch_kept")
+            residual = "—" if fraction is None else f"{fraction:.1%}"
+            html.append(
+                f"<tr><td>{row['frame']}/{row['uid']}</td><td>{row['expected']}</td><td>{qa['status']}</td><td>{residual}</td></tr>"
+            )
+        html.append("</table>")
+    if (root / "v2_09_survey.json").exists():
+        survey_data = read_json(root / "v2_09_survey.json")
+        if survey_data.get("passed"):
+            html.append(
+                f"<p>矿区主场 #{survey_data['main']['index']}，参考场 #{survey_data['reference']['index']}，相距 {survey_data['separation_m']:.1f} 米。</p>"
+            )
+    if (root / "paint.json").exists():
+        colors = read_json(root / "paint.json")
+        html.append("<p>六车场用色 · " + escape(str(colors.get("chosen") or "待核实")) + "</p>")
+        for model, row in colors.get("blueprints", {}).items():
+            ratios = [f"{v.get('green_fraction', 0):.1%}" for v in row.get("measurements", [])]
+            html.append(f"<p>{escape(model)} · 绿漆响应面积（35° / 145°） {' / '.join(ratios)}</p>")
+    for f in [
+        "banner/comparison.jpg",
+        *[f"paint_{k}/comparison.jpg" for k in ("charger", "police", "patrol", "taxi", "mini")],
+    ]:
+        if (root / f).is_file():
+            html.append(f'<details><summary>{f}</summary><img loading="lazy" src="{f}"></details>')
+    for f in (
+        "banner.json",
+        "v2_09_survey.json",
+        "paint.json",
+        "validation.json",
+        "dataset_manifest.json",
+    ):
+        if (root / f).exists():
+            html.append(f' <a href="{f}">{f}</a> ')
+    for s in log["scenes"]:
+        sid = escape(s["id"])
+        html.append(
+            f'<p><a href="{sid}/quality.json">{sid} 分车质量</a> · <a href="{sid}/queries.json">查询索引</a> · <a href="{sid}/ambiguous_ref_candidates.json">待判歧义图</a></p>'
+        )
+        html.append(
+            f"<section><h2>{escape(s['id'])}</h2><p>{s['frames']} 帧，{s['questions']} 份查询</p>"
+        )
+        for f in s["sheets"]:
+            html.append(
+                f'<details><summary>{escape(f)}</summary><img loading="lazy" src="{escape(f)}"></details>'
+            )
+        html.append("</section>")
+    if log.get("error"):
+        html.append(f"<p>{escape(log['error'])}</p>")
+    for f in log.get("partial_sheets", []):
+        html.append(
+            f'<details><summary>未验收 · {escape(f)}</summary><img loading="lazy" src="{escape(f)}"></details>'
+        )
+    (root / "index.html").write_text("\n".join(html), encoding="utf-8")
+
+
+def execute(carla, client, versions, spec, pilot, base, v1, root, log):
+    if list(versions) != [spec["version"]] * 2:
+        raise ValueError(f"expected CARLA 0.10.0 client and server, got {versions}")
+    town, mine = pilot["scenes"]
+    if [(s["id"], len(s["cars"])) for s in (town, mine)] != [("v2_01", 4), ("v2_09", 6)]:
+        raise ValueError("only the approved four- and six-car pilots are supported")
+    cfg = base["capture"]
+
+    def record(name, result):
+        log["gates"][name] = dict(passed=result["passed"])
+        if "error" in result:
+            log["gates"][name]["error"] = result["error"]
+        atomic_json(root / "run.json", log)
+        print(f"{name}: {log['gates'][name]}", flush=True)
+
+    timeout = pilot["map_load_timeout_seconds"]
+    with restore_map(client, timeout):
+        world = switch(client, town["map"], timeout)
+        archive, frames = archive_inputs(v1, spec, root)
+        try:
+            report = banner_regression(carla, world, cfg, spec, root, archive, frames)
+        except (ValueError, TimeoutError) as e:
+            report = dict(passed=False, error=str(e))
+        record("banner", report)
+        world = switch(client, mine["map"], timeout)
+        try:
+            sites = survey(
+                carla,
+                world,
+                mine,
+                spec,
+                pilot,
+                root,
+                lambda main, ref: fit_pair(carla, world, mine, main, ref, base, spec, pilot),
+            )
+        except ValueError as e:
+            sites = dict(passed=False, error=str(e))
+        record("mine_survey", sites)
+        if sites["passed"]:
+            paint_anchor = sites["main"]["poses"][0]
+        else:
+            points = world.get_map().get_spawn_points()
+            paint_anchor = list(pose_values(points[0])) if points else None
+        light = dict(cfg["weather"])
+        light.update(spec["weather"][mine["weather"]])
+        try:
+            if paint_anchor is None:
+                raise ValueError("no available Mine_01 paint station")
+            paint = paint_gate(
+                carla, world, dict(cfg, weather=light), spec, pilot, paint_anchor, root
+            )
+        except (ValueError, TimeoutError) as e:
+            paint = dict(passed=False, error=str(e))
+        record("paint", paint)
+        if not released(log["gates"]):
+            log["status"] = "gates_failed"
+            return
+        # Stay on Mine for the six-car pilot to avoid an extra map reload.
+        for scene in (mine, town):
+            world = switch(client, scene["map"], timeout)
+            if scene == town:
+                sites = survey(carla, world, town, spec, pilot, root)
+            log["status"] = "capturing_" + scene["id"]
+            atomic_json(root / "run.json", log)
+            log["scenes"].append(
+                scene_run(carla, world, scene, sites, base, spec, pilot, paint["chosen"], root)
+            )
+            atomic_json(root / "run.json", log)
+    from dinoexp.v2_pilot_validation import audit
+
+    audit(root, log)
+    log["status"] = "awaiting_human_review"
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--plan", action="store_true")
+    p.add_argument("--output", type=Path)
+    p.add_argument("--v1-root", type=Path, default=ROOT / "data/multicar_descent_orbit_v1")
+    p.add_argument("--validate", type=Path, help="recheck both saved pilots offline")
+    args = p.parse_args(argv)
+    pilot, spec = read_json(PILOT), read_json(V2)
+    base = read_json(ROOT / spec["base_sensor_config"])
+    base["capture"].update(
+        camera_attributes=dict(pilot["camera_attributes"]),
+        warmup_ticks=pilot["warmup_ticks"],
+        burst=pilot["burst"],
+    )
+    if args.validate:
+        from dinoexp.v2_pilot_validation import audit
+
+        print(audit(args.validate, read_json(args.validate / "run.json")))
+        return
+    if args.plan:
+        print(json.dumps(dict(gates=GATES, release=pilot), indent=2))
+        return
+    import carla
+    from capture import connect
+
+    (ROOT / "out").mkdir(exist_ok=True)
+    if args.output:
+        root = args.output.resolve()
+        root.mkdir(parents=True, exist_ok=False)
+    else:
+        root = Path(tempfile.mkdtemp(prefix="multicar_v2_pilot_", dir=ROOT / "out"))
+    print(f"Output: {root}", flush=True)
+    log = dict(gates={}, scenes=[], started=now(), status="preparing")
+    inputs = [
+        PILOT,
+        V2,
+        ROOT / spec["base_sensor_config"],
+        Path(__file__),
+        ROOT / "capture_multicar_v2.py",
+        *sorted((ROOT / "dinoexp").glob("v2_*.py")),
+    ]
+    atomic_json(
+        root / "configuration.json",
+        dict(
+            pilot=pilot,
+            v2=spec,
+            base=base,
+            hashes={f.relative_to(ROOT).as_posix(): sha256(f) for f in inputs},
+        ),
+    )
+    try:
+        client, _, versions = connect(carla, base["capture"])
+        with capture_lock(ROOT / "data"):
+            execute(carla, client, versions, spec, pilot, base, args.v1_root, root, log)
+    except BaseException as e:
+        log.update(status="failed", error=f"{type(e).__name__}: {e}")
+        for scene in pilot["scenes"]:
+            directory = root / scene["id"]
+            f = directory / "frames.jsonl"
+            if f.is_file() and scene["id"] not in {s["id"] for s in log["scenes"]}:
+                try:
+                    log.setdefault("partial_sheets", []).extend(
+                        preview(root, directory, json_rows(f))
+                    )
+                except (OSError, ValueError) as preview_error:
+                    log["preview_error"] = str(preview_error)
+        raise
+    finally:
+        log["finished"] = now()
+        atomic_json(root / "run.json", log)
+        page(root, log)
+        print(root / "index.html", flush=True)
+    if log["status"] != "awaiting_human_review":
+        raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main()

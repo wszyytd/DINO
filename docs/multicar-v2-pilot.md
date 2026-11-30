@@ -1,5 +1,31 @@
 # 多车 v2 探测与 Pilot 验收
 
+## 已确认的两场 Pilot
+
+配车与机位已确认。服务器在独占、空闲的 CARLA 0.10.0 会话执行下列命令。程序会加载 Town10HD_Opt 和 Mine_01，结束或抛出异常时恢复入口地图、天气、世界设置和观察者位置。加载地图会创建新的模拟器 episode。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate carla10 &&
+python -u run_multicar_v2_pilot.py
+```
+
+同一条命令先执行三项检查，通过后自动采两场。每次在 `out/multicar_v2_pilot_*` 新建目录。终端打印本次路径和逐帧 clean 数。输出含逐车移车/恢复对照原图，请为大量 PNG 预留磁盘。单独查看计划可用 `python run_multicar_v2_pilot.py --plan`。
+
+1. Town10HD_Opt 按归档车姿重复 3 个横幅例和 3 个干净对照。固定 manual、ISO 100、f/4、1/200 秒。每次移动相机或车辆后预热 16 tick，同一机位取 5 个不同 tick 的 RGB 中位图作差分。每个实际传感器的属性记录在 sensor.json。原有像素差分、复拍噪声和面积阈值全部沿用。三张阳性均须为 rejected，人工标注横幅块保留率各 ≤5%，三张阴性均须为 passed。
+2. Mine_01 枚举出生点，补充去重的 OpenDRIVE 候选点。测六处车位的中心和四个轮迹位置，核对地表、坡度、车群高差、相机走廊和逐车环绕通视。在两处实摆本次六车并检查落稳、车距和框投影，两锚点水平距离至少 65 米。勘位结果含经测试的位置、拒绝原因及通过场地的实际坐标。
+3. 在矿区留出光照下对普通 Charger、警用 Charger、Patrol、Ford 出租车和 Mini 分别取 35°、145°。同姿态拍白、白色复拍、绿和蓝。在对齐的掩膜内确认相应色度变化超过两次白图的波动。五款在两个角度都通过绿色时整场用绿；否则须五款在两个角度都通过蓝色才整场改蓝。单项不确定时保留已完成的报告。
+
+通过后先采当前矿区的六车 v2_09，然后回 Town10HD_Opt 采四车 v2_01（#75 与 #78）。每场 7 次下降、18 次环绕、18 个独立低角点和 8 个独立高角点。换域正例沿用原演员，重新落地、换车位和天气；六车场两个缺席 donor 各取两张不同视角的 clean 参考。独立原始 RGB 与末帧实例掩膜同步保存，差分用的中位图另存。
+
+完成时 run.json 中的状态为 awaiting_human_review，入口是 index.html。先看每场的 reference_review.jpg，再看 high_probe 拼图和 quality.json。紫色标出原实例掩膜中未获 RGB 对照支持的部分。待人工复核的近车尾参考列在 ambiguous_ref_candidates.json。数据与问题索引在 dataset_manifest.json 和各场 queries.json。两场执行完即停。若门槛未过，进程以非零状态退出，仍请同步整个输出目录并查看拼图和错误记录。同步后可运行 `python run_multicar_v2_pilot.py --validate 本次输出目录`，离线重算门槛证据与候选/参考资产哈希。
+
+相机配置项与测地射线对应 CARLA 0.10.0 发布源码。[RGB 传感器文档](https://github.com/carla-simulator/carla/blob/0.10.0/Docs/ref_sensors.md) · [World Python 接口](https://github.com/carla-simulator/carla/blob/0.10.0/PythonAPI/carla/src/World.cpp)
+
+## 前次资源探测记录
+
 本轮先确认实拍证据，再定两场 Pilot 的车型、背景和太阳角。服务器探测脚本有 plan、archive-check、inventory 和 probe 四个阶段。inventory 只查询目录；probe 在独占的空闲会话临时创建相机和车辆，移动自建演员、拍照、清理并恢复世界设置与天气。加载地图保持为 Town10HD_Opt，以复现归档横幅。探测只读取 v1 归档，输出使用全新目录。
 
 ## 服务器第一步

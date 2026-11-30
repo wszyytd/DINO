@@ -1,0 +1,140 @@
+{
+  "schema": "multicar_v2_pilot_release_1",
+  "camera_attributes": {
+    "exposure_mode": "manual",
+    "shutter_speed": 200,
+    "iso": 100,
+    "fstop": 4,
+    "gamma": 2.2,
+    "motion_blur_intensity": 0
+  },
+  "warmup_ticks": 16,
+  "burst": 5,
+  "map_load_timeout_seconds": 240,
+  "white": [
+    238,
+    238,
+    238
+  ],
+  "green": [
+    44,
+    129,
+    83
+  ],
+  "blue": [
+    25,
+    48,
+    220
+  ],
+  "fleet": {
+    "charger": "vehicle.dodge.charger",
+    "police": "vehicle.dodgecop.charger",
+    "patrol": "vehicle.nissan.patrol",
+    "taxi": "vehicle.taxi.ford",
+    "mini": "vehicle.mini.cooper"
+  },
+  "scenes": [
+    {
+      "id": "v2_01",
+      "map": "Town10HD_Opt",
+      "split": "train",
+      "anchors": [
+        75,
+        78
+      ],
+      "spacing": 7,
+      "radius": 15,
+      "weather": "overcast",
+      "ref_weather": "bright",
+      "cars": [
+        [
+          "charger",
+          "white"
+        ],
+        [
+          "police",
+          "white"
+        ],
+        [
+          "mini",
+          "white"
+        ],
+        [
+          "mini",
+          "blue"
+        ]
+      ],
+      "donors": [
+        [
+          "patrol",
+          "white"
+        ]
+      ]
+    },
+    {
+      "id": "v2_09",
+      "map": "Mine_01",
+      "split": "val",
+      "spacing": 6.8,
+      "radius": 19,
+      "weather": "val_light",
+      "ref_weather": "side_sun",
+      "cars": [
+        [
+          "charger",
+          "accent"
+        ],
+        [
+          "police",
+          "accent"
+        ],
+        [
+          "patrol",
+          "accent"
+        ],
+        [
+          "patrol",
+          "white"
+        ],
+        [
+          "taxi",
+          "accent"
+        ],
+        [
+          "mini",
+          "white"
+        ]
+      ],
+      "donors": [
+        [
+          "charger",
+          "white"
+        ],
+        [
+          "mini",
+          "accent"
+        ]
+      ]
+    }
+  ],
+  "descent_radius_six": [
+    8,
+    13,
+    16,
+    18,
+    19,
+    19,
+    19
+  ],
+  "station_yaws_deg": [
+    17,
+    109,
+    208,
+    317,
+    54,
+    147
+  ],
+  "max_footprint_slope_deg": 8,
+  "max_site_relief_m": 1.5,
+  "min_high_clean_per_car": 3
+}

@@ -29,10 +29,51 @@ def session(carla, world, cfg, directory):
                 setattr(weather, name, value)
             world.set_weather(weather)
             sensors, queues = spawn_sensors(carla, world, owned, cfg)
+            burst = cfg.get("burst", 1)
+            if burst > 1:
+                actual = dict(sensors[0].attributes)
+                for attr, expected in cfg["camera_attributes"].items():
+                    if isinstance(expected, str):
+                        matches = actual.get(attr, "").lower() == expected
+                    else:
+                        matches = attr in actual and np.isclose(float(actual[attr]), expected)
+                    if not matches:
+                        raise ValueError(f"RGB sensor setting mismatch: {attr}={actual.get(attr)}")
+                atomic_json(
+                    directory / "sensor.json",
+                    dict(
+                        actual=actual,
+                        burst=burst,
+                        warmup_ticks=cfg["warmup_ticks"],
+                        weather=cfg["weather"],
+                    ),
+                )
 
             def photo(pose, tag):
                 place_camera(carla, sensors, pose)
-                return get_pair(world, queues, pose, cfg, directory / "retries.jsonl", tag)
+                pixels, raw, meta = get_pair(
+                    world, queues, pose, cfg, directory / "retries.jsonl", tag
+                )
+                photo.last_rgb = pixels
+                if burst == 1:
+                    return pixels, raw, meta
+                images, frames = [pixels], [meta["rgb"]["frame"]]
+                for _ in range(burst - 1):
+                    pixels, raw, meta = get_pair(
+                        world,
+                        queues,
+                        pose,
+                        dict(cfg, warmup_ticks=1),
+                        directory / "retries.jsonl",
+                        tag,
+                    )
+                    images.append(pixels)
+                    frames.append(meta["rgb"]["frame"])
+                if sorted(set(frames)) != frames:
+                    raise ValueError("non-monotonic exposure burst")
+                photo.last_rgb = pixels
+                meta["burst_frames"] = frames
+                return np.partition(np.stack(images), burst // 2, axis=0)[burst // 2], raw, meta
 
             yield owned, sensors, photo
     finally:
@@ -86,13 +127,13 @@ def component_trials(attrs, names):
     return found
 
 
-def one_blueprint(carla, world, cfg, rc, bp_id, attrs, directory, anchor):
+def one_blueprint(carla, world, cfg, rc, bp_id, attrs, directory, anchor, *, score=None):
     colors = rc["paint_colors"]
     can_paint = attrs.get("color", {}).get("modifiable", False)
     controls = component_trials(attrs, rc["component_names"])
     trials = [("white", {}), ("white_repeat", {})]
     if can_paint:
-        trials += [("red", {}), ("blue", {})]
+        trials += [(name, {}) for name in colors if name != "white"]
     trials += [(key, {key: options[0]}) for key, options in controls.items() if options]
     images = {a: {} for a in rc["angles"]}
     cards, assets, variants = [], {}, {}
@@ -122,13 +163,17 @@ def one_blueprint(carla, world, cfg, rc, bp_id, attrs, directory, anchor):
                     sensor=meta["rgb"],
                     attributes=dict(actor.attributes),
                 )
+                if "burst_frames" in meta:
+                    assets[stem]["burst_frames"] = meta["burst_frames"]
                 cards.append((stem, crop(rgb, mask)))
             if not actor.destroy():
                 raise RuntimeError("failed to remove probe vehicle")
             owned.remove(actor)
             world.tick(cfg["timeout"])
     contact_sheet(directory / "comparison.jpg", cards)
-    scores = [paint_response(views, rc) for views in images.values()] if can_paint else []
+    scores = (
+        [(score or paint_response)(views, rc) for views in images.values()] if can_paint else []
+    )
     statuses = {row["status"] for row in scores}
     status = next(iter(statuses)) if len(statuses) == 1 else "unverified"
     for key, options in controls.items():
@@ -255,7 +300,7 @@ def banner_regression(carla, world, cfg, v2, root, archive, original_frames):
                 overlay = full.copy()
                 overlay[mask & ~confirmed] = [255, 40, 170]
                 cards += [
-                    (stem + " / " + t, crop(img, mask))
+                    (stem + " / " + t, crop(img, mask) if mask.any() else img)
                     for t, img in (("RGB", full), ("removed", empty), ("unsupported", overlay))
                 ]
                 rows.append(
@@ -272,6 +317,8 @@ def banner_regression(carla, world, cfg, v2, root, archive, original_frames):
                         assets=asset,
                     )
                 )
+                if "burst_frames" in meta:
+                    rows[-1]["burst_frames"] = [m["burst_frames"] for m in (meta, m1, m2, m3)]
                 atomic_json(root / "banner.json", dict(passed=False, complete=False, cases=rows))
     contact_sheet(directory / "comparison.jpg", cards)
     result = dict(passed=bool(rows) and all(r["passed"] for r in rows), complete=True, cases=rows)
