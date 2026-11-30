@@ -17,11 +17,11 @@ from .routing_foreground import foreground_keys, foreground_patch_weights
 
 
 class ViewHeading(nn.Module):
-    def __init__(self, input_dim=768):
+    def __init__(self, input_dim=768, output_dim=2):
         super().__init__()
         self.input_dim = input_dim
         self.cell_projection = nn.Sequential(nn.Linear(input_dim, 32), nn.GELU())
-        self.heading = nn.Sequential(nn.Linear(16 * 32, 64), nn.GELU(), nn.Linear(64, 2))
+        self.heading = nn.Sequential(nn.Linear(16 * 32, 64), nn.GELU(), nn.Linear(64, output_dim))
 
     def forward(self, grids):
         cells = self.cell_projection(grids * math.sqrt(self.input_dim))
