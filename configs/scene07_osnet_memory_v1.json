@@ -1,0 +1,10 @@
+{
+  "budgets": [4, 8],
+  "ema_previous_weight": 0.9,
+  "appearance_merge_cosine": 0.9,
+  "view_merge_degrees": 22.5,
+  "tail_frames": [
+    "orbit_016", "orbit_015", "orbit_016", "orbit_017",
+    "orbit_016", "orbit_015", "orbit_016", "orbit_017"
+  ]
+}
