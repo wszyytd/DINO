@@ -115,7 +115,7 @@ def verify_assets(root, group):
                 raise ValueError(f"mask and recorded tight box differ: {s['mask']['path']}")
 
 
-def orbit_group(root):
+def orbit_inventory(root):
     manifest = read_json(root / "dataset_manifest.json")
     if root_hashes(root) != read_json(root / "dataset.sha256.json"):
         raise ValueError("multicar root metadata changed")
@@ -133,7 +133,7 @@ def orbit_group(root):
         root, case, cfg
     )  # Recomputes masks, geometry, quality and clean write/probe index.
     size = [cfg["capture"]["width"], cfg["capture"]["height"]]
-    samples, probes = {}, []
+    samples, probes, poses = {}, [], {}
     banks = {k: [] for k in "ABCD"}
     for row in json_rows(root / case["path"] / "frames.jsonl"):
         for uid, obj in sorted(row["objects"].items()):
@@ -142,6 +142,7 @@ def orbit_group(root):
             f = row["state_id"]
             k = f"{f}/{uid}"
             car = uid.rsplit(":", 1)[-1]
+            poses[k] = (row["camera_pose"], obj["center"], obj["pose"])
             samples[k] = dict(
                 image=row["image_path"],
                 rgb_sha256=row["rgb_sha256"],
@@ -159,6 +160,11 @@ def orbit_group(root):
                 banks[car].append(k)
             else:
                 raise ValueError("unknown camera stage")
+    return case, samples, probes, banks, poses
+
+
+def orbit_group(root):
+    case, samples, probes, banks, _ = orbit_inventory(root)
     qs = [
         dict(
             scene=case["scene_id"],
@@ -198,12 +204,41 @@ def make_plan(args):
         or pair_run["checkpoints"] != old["checkpoints"]
     ):
         raise ValueError("archived source or dataset mismatch")
-    groups = {
-        "street17": street_group(street, args.pairs / "pairs.json", plan),
-        "scene07": orbit_group(args.multicar_data),
-    }
-    roots = {"street17": street, "scene07": args.multicar_data}
+    groups = {"street17": street_group(street, args.pairs / "pairs.json", plan)}
+    roots = {"street17": street}
+    if args.cohort == "both":
+        groups["scene07"] = orbit_group(args.multicar_data)
+        roots["scene07"] = args.multicar_data
     return groups, roots, old
+
+
+def street_asset_audit(root, group):
+    """Check every unique required path, even when both RGB and mask are missing."""
+    files = {}
+    sample_files = {}
+    for key, photo in group["samples"].items():
+        names = []
+        for role, name, expected in (
+            ("rgb", photo["image"], photo["rgb_sha256"]),
+            ("mask", photo["mask"]["path"], photo["mask"]["sha256"]),
+        ):
+            names.append(name)
+            if name not in files:
+                path = checked_path(root, name)
+                actual = sha(path) if path.is_file() else None
+                files[name] = dict(
+                    role=role, expected=expected, actual=actual, ok=actual == expected
+                )
+            if files[name]["expected"] != expected:
+                raise ValueError(f"conflicting expected hashes for {name}")
+        sample_files[key] = names
+    incomplete = {}
+    for q in group["questions"]:
+        keys = [q["query"], *(p["sample"] for p in q["gallery"])]
+        missing = sorted({s for k in keys for s in sample_files[k] if not files[s]["ok"]})
+        if missing:
+            incomplete[q["query"]] = missing
+    return dict(files=files, incomplete=incomplete, total=len(group["questions"]))
 
 
 def evaluate(group, rows):

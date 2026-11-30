@@ -7,7 +7,13 @@ from tempfile import NamedTemporaryFile, mkdtemp
 from urllib.request import urlopen
 import shutil
 
-from dinoexp.readout_benchmark import READERS, evaluate, make_plan, verify_assets
+from dinoexp.readout_benchmark import (
+    READERS,
+    evaluate,
+    make_plan,
+    street_asset_audit,
+    verify_assets,
+)
 from dinoexp.readout_scorers import OSNET_SHA256, load_osnet, score_group
 from dinoexp.region_ab_data import digest_json, sha, write_json
 
@@ -42,10 +48,11 @@ def report(summary):
     lines = [
         "# 固定真值近角度原型的身份读出对照",
         "",
-        "scene_07 的每个查询从每辆车的完整 clean 写入流中各选一张。",
         "主表只在车辆中选择。另表允许原配 Reader 选择 Null。所有查询均有已知身份。",
         "改对 / 改错分别表示对应 Reader 答错后改对、答对后改错的题数。逐题 ID 见 summary.json。",
     ]
+    if "scene07" in summary:
+        lines.append("scene_07 的每个查询从每辆车的完整 clean 写入流中各选一张。")
     if "street17" in summary:
         lines.append("旧街景单独统计，使用 skip_boundary 的归档原型和原配 Reader 得分。")
     for cohort, modes in summary.items():
@@ -102,21 +109,7 @@ def report(summary):
     return "\n".join(lines) + "\n"
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--cohort",
-        choices=("both", "scene07"),
-        default="both",
-        help="select the four-car scene alone or both fixed cohorts",
-    )
-    parser.add_argument(
-        "--pairs", type=Path, default=Path("out/experiment8_identity_pairs_4y_n1y28")
-    )
-    parser.add_argument("--street-data", type=Path)
-    parser.add_argument(
-        "--multicar-data", type=Path, default=Path("data/multicar_descent_orbit_v1")
-    )
+def add_model_args(parser):
     parser.add_argument(
         "--source-run", type=Path, default=Path("out/region_sequence_mask_20261112_152736")
     )
@@ -132,6 +125,59 @@ def main(argv=None):
         action="store_true",
         help="fetch and verify the official ONNX if missing",
     )
+
+
+def frozen_scorers(args, reference):
+    import torch
+    import openvino
+    from dinoexp.memory_retention_eval import frozen_runtime
+
+    prepare_model(args.osnet, args.download_osnet)
+    embed = load_osnet(args.osnet)
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.set_num_threads(4)
+    runtime, source, backbone = frozen_runtime(args)
+    if (source["teacher_sha256"], backbone) != (
+        reference["teacher_sha256"],
+        reference["backbone_sha256"],
+    ):
+        raise ValueError("encoder differs from archived benchmark")
+    versions = dict(
+        teacher_sha256=source["teacher_sha256"],
+        backbone_sha256=backbone,
+        osnet_sha256=OSNET_SHA256,
+        openvino_version=openvino.__version__,
+        torch_version=str(torch.__version__),
+        reader_device=str(runtime.device),
+        osnet_device="CPU",
+    )
+    return runtime, embed, versions
+
+
+def output_folder(path, prefix):
+    if path:
+        path.mkdir(parents=True, exist_ok=False)
+        return path
+    Path("out").mkdir(exist_ok=True)
+    return Path(mkdtemp(prefix=prefix, dir="out"))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cohort", choices=("both", "scene07", "street17"), default="both")
+    parser.add_argument(
+        "--pairs", type=Path, default=Path("out/experiment8_identity_pairs_4y_n1y28")
+    )
+    parser.add_argument("--street-data", type=Path)
+    parser.add_argument(
+        "--multicar-data", type=Path, default=Path("data/multicar_descent_orbit_v1")
+    )
+    parser.add_argument(
+        "--audit-street-assets",
+        action="store_true",
+        help="save a street17 file inventory and archived Reader results; exit 2 if incomplete",
+    )
+    add_model_args(parser)
     parser.add_argument(
         "--plan-only", action="store_true", help="audit the fixed galleries without running models"
     )
@@ -142,6 +188,10 @@ def main(argv=None):
     )
     parser.add_argument("--output", type=Path, help="new directory for results or the offline plan")
     args = parser.parse_args(argv)
+    if args.audit_street_assets and (
+        args.cohort != "street17" or args.plan_only or args.verify_assets
+    ):
+        parser.error("--audit-street-assets is a separate offline mode for --cohort street17")
     groups, roots, old = make_plan(args)
     plan = dict(
         protocol="gt_identity_readout_v1",
@@ -149,6 +199,23 @@ def main(argv=None):
         cohort_sha256=digest_json(groups),
         groups=groups,
     )
+    if args.audit_street_assets:
+        g = groups["street17"]
+        audit = street_asset_audit(roots["street17"], g)
+        folder = output_folder(args.output, "experiment8_street17_audit_")
+        rows = [dict(query=q["query"], scores=q["archived_readers"]) for q in g["questions"]]
+        archived = {"street17": evaluate(g, rows)}
+        write_json(folder / "asset_audit.json", audit)
+        write_json(folder / "summary.json", archived)
+        (folder / "archived_readers.md").write_text(report(archived), encoding="utf8")
+        print(
+            f"street17: {audit['total'] - len(audit['incomplete'])}/{audit['total']} questions have verified files. Audit: {folder}",
+            flush=True,
+        )
+        if audit["incomplete"]:
+            raise SystemExit(2)
+        verify_assets(roots["street17"], g)
+        return
     for k, g in groups.items():
         print(
             f"{k}: {len(g['questions'])} queries, {len(g['labels'])} candidates, {len(g['samples'])} unique vehicle photos",
@@ -159,12 +226,7 @@ def main(argv=None):
     print(f"Cohort SHA-256: {plan['cohort_sha256']}", flush=True)
     if args.plan_only and not args.output:
         return
-    if args.output:
-        folder = args.output
-        folder.mkdir(parents=True, exist_ok=False)
-    else:
-        Path("out").mkdir(exist_ok=True)
-        folder = Path(mkdtemp(prefix="experiment8_readout_benchmark_", dir="out"))
+    folder = output_folder(args.output, "experiment8_readout_benchmark_")
     write_json(folder / "plan.json", plan)
     print(f"Output: {folder}", flush=True)
     if args.plan_only:
@@ -195,25 +257,14 @@ def main(argv=None):
     write_json(folder / "run.json", info)
     try:
         import torch
-        import openvino
-        from dinoexp.memory_retention_eval import frozen_runtime
         from run_experiment8_pose_readout import load_identities
 
-        prepare_model(args.osnet, args.download_osnet)
-        embed = load_osnet(args.osnet)
-        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-        torch.set_num_threads(4)
-        runtime, source, backbone = frozen_runtime(args)
-        if (source["teacher_sha256"], backbone) != (old["teacher_sha256"], old["backbone_sha256"]):
-            raise ValueError("encoder differs from native Readers")
-        models = load_identities(old, runtime.device, backbone)
-        info.update(
-            teacher_sha256=source["teacher_sha256"],
-            backbone_sha256=backbone,
-            openvino_version=openvino.__version__,
-            torch_version=str(torch.__version__),
-            reader_device=str(runtime.device),
-            osnet_device="CPU",
+        runtime, embed, versions = frozen_scorers(args, old)
+        info.update(versions)
+        models = (
+            load_identities(old, runtime.device, versions["backbone_sha256"])
+            if "scene07" in groups
+            else None
         )
         summary = {}
         with torch.inference_mode():

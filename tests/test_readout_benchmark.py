@@ -166,6 +166,44 @@ def test_macro_and_flips_use_both_paired_readers():
         evaluate(dict(labels=["A", "B"], questions=qs), invalid)
 
 
+def test_street_audit_and_independent_scoring(tmp_path, monkeypatch):
+    g = photos(tmp_path)
+    for q in g["questions"]:
+        q["archived_readers"] = {r: [1, 0, 0, 0, -1] for r in ("experiment7", "epoch100")}
+    (tmp_path / "dataset_manifest.json").write_text("{}")
+    (tmp_path / "pairs.json").write_text("[]")
+    monkeypatch.setattr(
+        cli,
+        "make_plan",
+        lambda args: ({"street17": g}, {"street17": tmp_path}, {"checkpoints": {}}),
+    )
+    monkeypatch.setattr(
+        cli,
+        "frozen_scorers",
+        lambda *args: (Runtime(), lambda crop: np.ones(512) / np.sqrt(512), {}),
+    )
+    monkeypatch.setattr(
+        "run_experiment8_pose_readout.load_identities",
+        lambda *args: pytest.fail("street uses archived Reader logits"),
+    )
+    args = ["--cohort", "street17", "--pairs", str(tmp_path)]
+    cli.main([*args, "--audit-street-assets", "--output", str(tmp_path / "ready")])
+    out = tmp_path / "scored"
+    cli.main([*args, "--output", str(out)])
+    assert len(read_json(out / "summary.json")["street17"]["closed"]) == 7
+    assert read_json(out / "run.json")["status"] == "complete"
+    (tmp_path / g["samples"]["writeA"]["image"]).unlink()
+    (tmp_path / g["samples"]["queryC"]["mask"]["path"]).write_bytes(b"bad")
+    out = tmp_path / "incomplete"
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*args, "--audit-street-assets", "--output", str(out)])
+    assert exc.value.code == 2
+    audit = read_json(out / "asset_audit.json")
+    assert len(audit["incomplete"]) == 4
+    assert len(audit["incomplete"]["queryC"]) == 2
+    assert set(read_json(out / "summary.json")["street17"]["closed"]) == {"experiment7", "epoch100"}
+
+
 def test_entrypoint_records_results_without_overwriting(tmp_path, monkeypatch):
     g = photos(tmp_path)
     (tmp_path / "dataset_manifest.json").write_text("{}")

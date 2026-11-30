@@ -4,6 +4,34 @@
 
 ## 服务器运行
 
+### scene_07 水平选图与三维选图的逐题对照
+
+保留 `out/experiment8_readout_benchmark_gx94oenp` 的正式输出。两种选图共用 70 份 clean 查询和全部 clean 写入，每次从 A/B/C/D 的写入流各选一张。水平规则沿用原始相对方位角。三维规则从每辆车的标注中心指向相机光心，按车辆当帧完整旋转（pitch、yaw、roll）把单位向量变换到各自车身坐标系，再取两向量的球面夹角。并列时沿用写入顺序。这是使用真值位姿选图的诊断。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate dino-probe &&
+python -u run_experiment8_view_direction.py --plan-only &&
+python -u run_experiment8_view_direction.py --device cuda:0 --download-osnet
+```
+
+离线计划逐项核对归档的水平原型、裁图和图像摘要。两种规则的候选并集共 164 份单车照片，280 次候选选择中有 47 次换图。推理只需提取一次并集特征。水平组逐题核对归档的两种闭集预测和四个候选余弦分数（绝对容差 0.0001）。通过后才生成配对报告。
+
+打开终端打印的新 `out/experiment8_view_direction_*/report.md`。OSNet 前景报告原错 6 题救回数、原对 64 题损失数；DINOv2 网格对应 12 题和 58 题。每种规则各有逐车成绩、平衡准确率和混淆矩阵。`questions.json` 保留两组原型、分数和预测，`gap` 是水平角差，`sphere_gap_deg` 是三维夹角，单位均为度。`summary.json` 保留四种答对／答错转移的全部查询 ID。`plan.json` 包含车身坐标系单位向量和输入摘要。
+
+### 独立评测旧街景 17 题
+
+在同一仓库和 `dino-probe` 环境中单独运行下列命令。第一条检查 36 张 RGB、37 张车辆掩膜，逐题要求查询和 A/B 两张原型均匹配原始哈希，并导出两套归档 Reader 的分数汇总和混淆矩阵。第二条在 17 题齐全后执行。可在两条命令都加 `--street-data /实际的完整数据根目录`。
+
+```bash
+python -u run_experiment8_readout_benchmark.py --cohort street17 --audit-street-assets &&
+python -u run_experiment8_readout_benchmark.py --cohort street17 --device cuda:0 --download-osnet
+```
+
+审计输出到新的 `out/experiment8_street17_audit_*`。`asset_audit.json` 列出每个文件的所需及实际 SHA-256 和受影响题号。`archived_readers.md` 可独立阅读。缺图时审计以状态码 2 结束，保留该报告。完整推理使用归档 `skip_boundary` 水平近角原型和原配 logits，同表报告 OSNet 的前景、紧框、松框及 DINOv2 的均值、网格五种结果，另列 Reader 允许 Null 的结果。它有自己的结果目录，独立于四车对照。
+
 ### 只评测四车 scene_07
 
 旧街景原图缺失时可独立完成四车的七种打分。此模式读取四车数据和冻结模型所需的归档，核验 70 份查询和选中的候选原型。两套 Reader 仍由原实验的权重清单校验。输出的混淆矩阵、平衡准确率和逐题改对改错均来自这 70 题。

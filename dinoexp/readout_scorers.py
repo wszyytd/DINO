@@ -36,8 +36,8 @@ def load_osnet(path):
     return embed
 
 
-def osnet_crops(root, s):
-    for name in CROPS:
+def osnet_crops(root, s, crops=CROPS):
+    for name in crops:
         box = s["loose" if name == "loose" else "tight"]
         yield name, open_crop(root, dict(s, bbox=box), foreground=name == "foreground")
 
@@ -67,7 +67,7 @@ def reader_logits(models, observations, queries, questions):
     return out
 
 
-def score_group(group, root, runtime, models, embed):
+def score_group(group, root, runtime, models, embed, *, crops=CROPS):
     import torch
     from .dense_views import prepare_reference
     from .evidence_query_data import pixel_hash
@@ -75,34 +75,33 @@ def score_group(group, root, runtime, models, embed):
     from .routing_foreground import keys_from_sample, spatial_cosines
 
     questions = group["questions"]
-    native_archive = "archived_readers" in questions[0]
+    use_readers = models is not None and "archived_readers" not in questions[0]
     query_ids = {q["query"] for q in questions}
     observations, queries, dino, osnet = {}, {}, {}, {}
     if runtime.cfg["layers"][-1] != 12:
         raise ValueError("expected final DINOv2 ViT-B/14 block")
     for k, s in group["samples"].items():
         crop = open_crop(root, s, foreground=True)
-        if not native_archive and k in query_ids:
+        if use_readers and k in query_ids:
             raw, _, tokens, valid = runtime.reference(crop, pixel_hash(crop))
             raw = raw[0]
             queries[k] = runtime.tensor(tokens), runtime.tensor(valid)
         else:
             photo = prepare_reference(crop, runtime.cfg["image_size"])[0]
             raw = runtime.tensor(runtime.raw([photo])[0])
-            if not native_archive:
+            if use_readers:
                 tokens, valid = encode_crop(runtime, crop, "observations")
                 observations[k] = runtime.tensor(tokens), runtime.tensor(valid)
         dino[k] = keys_from_sample(runtime, root, s, raw)
-        osnet[k] = {name: embed(image) for name, image in osnet_crops(root, s)}
-    native = {} if native_archive else reader_logits(models, observations, queries, questions)
+        osnet[k] = {name: embed(image) for name, image in osnet_crops(root, s, crops)}
+    native = reader_logits(models, observations, queries, questions) if use_readers else {}
     rows = []
     for i, q in enumerate(questions):
         key = q["query"]
         bank = [p["sample"] for p in q["gallery"]]
-        scores = (
-            dict(q["archived_readers"]) if native_archive else {r: native[r][i] for r in READERS}
-        )
-        for name in CROPS:
+        scores = {r: logits[i] for r, logits in native.items()}
+        scores.update(q.get("archived_readers", {}))
+        for name in crops:
             scores["osnet_" + name] = [float(osnet[key][name] @ osnet[k][name]) for k in bank]
         mean_bank = torch.stack([dino[k]["foreground_mean"] for k in bank])
         means = dino[key]["foreground_mean"][None] @ mean_bank.T
