@@ -16,6 +16,8 @@ from .search_episodes import json_rows
 
 READERS = ("experiment7", "epoch100")
 PAIR_SHA = "5ece0f4e8a48a9e5661b31dd15a12615d1a979762b724b3019f22640a3350a75"
+READER_RUN = Path("out/experiment8_multiscene_heading_1rretja0/run.json")
+READER_RUN_SHA = "68f015b93a16eed8eddaebb42be6f975b1194279f5b2e62b119e89b6118882d9"
 CROPS = ("foreground", "tight", "loose")
 
 
@@ -173,6 +175,12 @@ def orbit_group(root):
 
 
 def make_plan(args):
+    if args.cohort == "scene07":
+        if sha(READER_RUN) != READER_RUN_SHA:
+            raise ValueError("archived Reader checkpoint manifest changed")
+        root = args.multicar_data
+        return {"scene07": orbit_group(root)}, {"scene07": root}, read_json(READER_RUN)
+
     pair_run = read_json(args.pairs / "run.json")
     pose = Path(pair_run["reference"])
     provenance = read_json(pose / "run.json")

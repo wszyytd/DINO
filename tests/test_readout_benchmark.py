@@ -168,10 +168,14 @@ def test_macro_and_flips_use_both_paired_readers():
 
 def test_entrypoint_records_results_without_overwriting(tmp_path, monkeypatch):
     g = photos(tmp_path)
-    (tmp_path / "pairs.json").write_text("[]")
     (tmp_path / "dataset_manifest.json").write_text("{}")
-    old = dict(checkpoints={}, teacher_sha256="teacher", backbone_sha256="backbone")
-    monkeypatch.setattr(cli, "make_plan", lambda args: ({"scene07": g}, {"scene07": tmp_path}, old))
+    record = tmp_path / "native_reader_run.json"
+    record.write_text(
+        '{"checkpoints":{}, "teacher_sha256":"teacher", "backbone_sha256":"backbone"}'
+    )
+    monkeypatch.setattr("dinoexp.readout_benchmark.READER_RUN", record)
+    monkeypatch.setattr("dinoexp.readout_benchmark.READER_RUN_SHA", sha(record))
+    monkeypatch.setattr("dinoexp.readout_benchmark.orbit_group", lambda root: g)
     monkeypatch.setitem(sys.modules, "openvino", SimpleNamespace(__version__="test"))
     monkeypatch.setattr(cli, "prepare_model", lambda *args: None)
     monkeypatch.setattr(cli, "load_osnet", lambda path: lambda crop: np.ones(512) / np.sqrt(512))
@@ -190,9 +194,23 @@ def test_entrypoint_records_results_without_overwriting(tmp_path, monkeypatch):
         lambda *args: (np.ones((1, 1), np.float32), np.array([True])),
     )
     out = tmp_path / "out"
-    args = ["--pairs", str(tmp_path), "--output", str(out)]
+    args = [
+        "--cohort",
+        "scene07",
+        "--multicar-data",
+        str(tmp_path),
+        "--output",
+        str(out),
+        "--street-data",
+        str(tmp_path / "missing"),
+        "--pairs",
+        str(tmp_path / "missing"),
+    ]
     cli.main(args)
-    assert read_json(out / "run.json")["status"] == "complete"
+    run = read_json(out / "run.json")
+    assert run["status"] == "complete" and run["cohorts"] == ["scene07"]
+    assert "pairs_sha256" not in run and "native_street_source" not in run
+    assert set(read_json(out / "summary.json")) == {"scene07"}
     assert len(read_json(out / "scene07_questions.json")) == 4
     assert len(read_json(out / "summary.json")["scene07"]["closed"]) == 7
     assert "Charger C" in (out / "report.md").read_text(encoding="utf8")

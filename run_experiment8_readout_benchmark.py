@@ -42,10 +42,12 @@ def report(summary):
     lines = [
         "# 固定真值近角度原型的身份读出对照",
         "",
-        "旧街景使用 skip_boundary 的归档原型和原配 Reader 得分。scene_07 的每个查询从每辆车的完整 clean 写入流中各选一张。两组独立统计。",
+        "scene_07 的每个查询从每辆车的完整 clean 写入流中各选一张。",
         "主表只在车辆中选择。另表允许原配 Reader 选择 Null。所有查询均有已知身份。",
         "改对 / 改错分别表示对应 Reader 答错后改对、答对后改错的题数。逐题 ID 见 summary.json。",
     ]
+    if "street17" in summary:
+        lines.append("旧街景单独统计，使用 skip_boundary 的归档原型和原配 Reader 得分。")
     for cohort, modes in summary.items():
         for mode, methods in modes.items():
             lines.extend(
@@ -103,6 +105,12 @@ def report(summary):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--cohort",
+        choices=("both", "scene07"),
+        default="both",
+        help="select the four-car scene alone or both fixed cohorts",
+    )
+    parser.add_argument(
         "--pairs", type=Path, default=Path("out/experiment8_identity_pairs_4y_n1y28")
     )
     parser.add_argument("--street-data", type=Path)
@@ -130,7 +138,7 @@ def main(argv=None):
     parser.add_argument(
         "--verify-assets",
         action="store_true",
-        help="also require original street photos in plan-only mode (always required for scoring)",
+        help="verify every selected RGB and vehicle mask in plan-only mode (always required for scoring)",
     )
     parser.add_argument("--output", type=Path, help="new directory for results or the offline plan")
     args = parser.parse_args(argv)
@@ -165,8 +173,7 @@ def main(argv=None):
         status="running",
         plan_sha256=sha(folder / "plan.json"),
         reader_checkpoints=old["checkpoints"],
-        native_street_source=str(args.pairs / "pairs.json"),
-        pairs_sha256=sha(args.pairs / "pairs.json"),
+        cohorts=list(groups),
         dataset_sha256={k: sha(v / "dataset_manifest.json") for k, v in roots.items()},
         osnet_sha256=OSNET_SHA256,
         osnet_path=str(args.osnet),
@@ -180,6 +187,11 @@ def main(argv=None):
             )
         },
     )
+    if "street17" in groups:
+        info.update(
+            native_street_source=str(args.pairs / "pairs.json"),
+            pairs_sha256=sha(args.pairs / "pairs.json"),
+        )
     write_json(folder / "run.json", info)
     try:
         import torch

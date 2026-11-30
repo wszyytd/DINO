@@ -4,6 +4,22 @@
 
 ## 服务器运行
 
+### 只评测四车 scene_07
+
+旧街景原图缺失时可独立完成四车的七种打分。此模式读取四车数据和冻结模型所需的归档，核验 70 份查询和选中的候选原型。两套 Reader 仍由原实验的权重清单校验。输出的混淆矩阵、平衡准确率和逐题改对改错均来自这 70 题。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate dino-probe &&
+python -u run_experiment8_readout_benchmark.py --cohort scene07 --plan-only --verify-assets &&
+python -m pip install "openvino==2025.4.1" &&
+python -u run_experiment8_readout_benchmark.py --cohort scene07 --device cuda:0 --download-osnet
+```
+
+### 同时评测旧街景和四车
+
 在已有实验七环境和原始数据所在的服务器执行。第一条 Python 命令会检查两组的原始 RGB、掩膜、紧框和哈希。正式推理也会执行这些检查。
 
 ```bash
