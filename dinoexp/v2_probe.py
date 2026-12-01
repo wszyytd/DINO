@@ -50,14 +50,17 @@ def session(carla, world, cfg, directory):
                     ),
                 )
 
-            def photo(pose, tag):
+            def photo(pose, tag, *, warmup_ticks=None):
                 if cameras is not None:
                     cameras.ensure(pose)
                 active_queues = cameras.queues if cameras is not None else queues
                 read_pair = diagnostic_pair if cameras is not None else get_pair
                 place_camera(carla, sensors, pose)
+                first = cfg if warmup_ticks is None else dict(cfg, warmup_ticks=warmup_ticks)
+                if warmup_ticks is not None and warmup_ticks < 1:
+                    raise ValueError("a synchronized capture requires a positive frame barrier")
                 pixels, raw, meta = read_pair(
-                    world, active_queues, pose, cfg, directory / "retries.jsonl", tag
+                    world, active_queues, pose, first, directory / "retries.jsonl", tag
                 )
                 photo.last_rgb = pixels
                 if burst == 1:
@@ -283,7 +286,17 @@ def catalogue(carla, world, cfg, rc, root, report):
         atomic_json(root / "resources.json", report)
 
 
-def banner_regression(carla, world, cfg, v2, root, archive, original_frames):
+def rescale_patch(patch, original_size, rendered_size):
+    sx, sy = np.divide(rendered_size, original_size)
+    return [
+        int(np.floor(patch[0] * sx)),
+        int(np.floor(patch[1] * sy)),
+        int(np.ceil(patch[2] * sx)),
+        int(np.ceil(patch[3] * sy)),
+    ]
+
+
+def banner_regression(carla, world, cfg, v2, root, archive, original_frames, *, control_ticks=None):
     directory = root / "banner"
     directory.mkdir()
     objects = archive["objects"]
@@ -305,25 +318,40 @@ def banner_regression(carla, world, cfg, v2, root, archive, original_frames):
                 pose = original_frames[frame]["camera_pose"]
                 actor, tf, *_ = geometry[uid]
                 full, raw, meta = photo(pose, frame)
+                source = photo.last_rgb if control_ticks is not None else None
+                options = {} if control_ticks is None else {"warmup_ticks": control_ticks}
                 mask = instance_labels(raw, mapping, [])[0][uid]
                 hidden = occlusion_probe_pose(pose_values(tf), pose)
                 try:
                     actor.set_transform(as_transform(carla, hidden))
-                    empty, _, m1 = photo(pose, frame + "_empty")
-                    repeat, _, m2 = photo(pose, frame + "_empty_repeat")
+                    empty, removed, m1 = photo(pose, frame + "_empty", **options)
+                    repeat, _, m2 = photo(pose, frame + "_empty_repeat", **options)
                 finally:
                     actor.set_transform(tf)
-                restored, raw_again, m3 = photo(pose, frame + "_restored")
+                restored, raw_again, m3 = photo(pose, frame + "_restored", **options)
                 back = instance_labels(raw_again, mapping, [])[0][uid]
-                confirmed, audit = visibility(full, empty, restored, repeat, mask, v2["visibility"])
+                confirmed, audit = visibility(
+                    full, empty, restored, repeat, mask, v2["visibility"], source=source
+                )
                 iou = float((back & mask).sum() / max(1, (back | mask).sum()))
                 historical = original_frames[frame]["objects"][uid]["mask"]
                 with Image.open(historical["absolute"]) as im:
+                    original_size = im.size
+                    if control_ticks is not None and im.size != (mask.shape[1], mask.shape[0]):
+                        im = im.resize((mask.shape[1], mask.shape[0]), Image.Resampling.NEAREST)
                     old = np.asarray(im.convert("L")) > 0
                 archive_iou = float((old & mask).sum() / max(1, (old | mask).sum()))
                 good = iou >= 0.99 and archive_iou >= 0.97
+                if control_ticks is not None:
+                    good = (
+                        good
+                        and not instance_labels(removed, mapping, [])[0][uid].any()
+                        and pose_matches(pose_values(actor.get_transform()), pose_values(tf))
+                    )
                 patch = v2["regression"]["occluder_patches_xyxy"].get(f"{frame}/{label}")
                 if patch:
+                    if control_ticks is not None:
+                        patch = rescale_patch(patch, original_size, (mask.shape[1], mask.shape[0]))
                     x0, y0, x1, y1 = patch
                     area = np.s_[y0:y1, x0:x1]
                     fraction = float(confirmed[area].mean())
@@ -345,6 +373,10 @@ def banner_regression(carla, world, cfg, v2, root, archive, original_frames):
                     confirmed=confirmed.astype("uint8") * 255,
                 ).items():
                     asset[key] = save_png(directory, directory / (stem + "_" + key + ".png"), arr)
+                if source is not None:
+                    asset["source"] = save_png(
+                        directory, directory / (stem + "_source.png"), source
+                    )
                 overlay = full.copy()
                 overlay[mask & ~confirmed] = [255, 40, 170]
                 cards += [
@@ -359,7 +391,7 @@ def banner_regression(carla, world, cfg, v2, root, archive, original_frames):
                         audit=audit,
                         restored_mask_iou=iou,
                         archived_mask_iou=archive_iou,
-                        passed=good and audit["status"] == expected,
+                        passed=bool(good and audit["status"] == expected),
                         source_rgb_sha256=original_frames[frame]["rgb_sha256"],
                         sensor_frames=[m["rgb"]["frame"] for m in (meta, m1, m2, m3)],
                         assets=asset,

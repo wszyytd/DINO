@@ -3,6 +3,7 @@
 import math
 import random
 from collections import Counter
+from functools import partial
 import numpy as np
 from PIL import Image
 
@@ -19,6 +20,7 @@ from .v2_pilot_sites import clearance_survey, mine_camera_check_path, trajectory
 from .v2_probe import calibrated_instances, session, crop
 from .v2_queries import check_query
 from .v2_render_checks import can_reuse_restored, contact_sheet, visibility
+from .v2_noise_check import noise_path, stationary_sequence
 
 
 def records(geometry):
@@ -232,8 +234,23 @@ def fit_pair(carla, world, scene, main, ref, base, v2, pilot):
     return results
 
 
-def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root, *, camera_check=False):
+def scene_run(
+    carla,
+    world,
+    scene,
+    survey,
+    base,
+    v2,
+    pilot,
+    accent,
+    root,
+    *,
+    camera_check=False,
+    noise_check=None,
+):
     sid = scene["id"]
+    if noise_check is not None and not camera_check:
+        raise ValueError("noise comparisons require the bounded mine camera check")
     if camera_check and (sid != "v2_09" or len(scene["cars"]) != 6):
         raise ValueError("the camera check requires the approved six-car mine layout")
     directory = root / (f"native_{base['capture']['width']}" if camera_check else sid)
@@ -306,7 +323,16 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root, *, cam
             stem, pose, stage = row["state_id"], row["pose"], row["stage"]
             folder = directory / stem
             folder.mkdir()
-            full, raw, meta = photo(pose, stem)
+            first = photo(pose, stem)
+            control_photo = photo
+            stationary = None
+            if noise_check is not None:
+                ticks = noise_check["ticks"]
+                first, stationary = stationary_sequence(
+                    photo, pose, stem, first, mapping, tags, folder, root, ticks
+                )
+                control_photo = partial(photo, warmup_ticks=ticks)
+            full, raw, meta = first
             original = photo.last_rgb
             rgb = save_png(root, folder / "rgb.png", original)
             median = save_png(root, folder / "rgb_median.png", full)
@@ -319,7 +345,7 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root, *, cam
                 record, filtered, restored = annotation(
                     carla,
                     world,
-                    photo,
+                    control_photo,
                     cfg,
                     v2["visibility"],
                     base["quality"],
@@ -363,6 +389,8 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root, *, cam
                 objects=lanes,
                 ignore_mask=save_png(root, folder / "ignore.png", ignore.astype("uint8") * 255),
             )
+            if stationary is not None:
+                item["stationary"] = stationary
             append_row(directory / "frames.jsonl", item)
             rows.append(item)
             print(
@@ -389,7 +417,9 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root, *, cam
         geo = spawn(candidates, main)
         env = setup(geo, main, "main")
         path = trajectory(env[1], main["anchor"][4], len(candidates), v2, pilot)
-        if camera_check:
+        if noise_check is not None:
+            path = noise_path(path, env[1], noise_check["candidate"])
+        elif camera_check:
             path = mine_camera_check_path(path, env[1])
         clearance_survey(carla, world, path)
         for row in path:

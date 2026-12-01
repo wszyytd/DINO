@@ -132,3 +132,20 @@ python -u run_multicar_v2_mine_camera_check.py out/multicar_v2_pilot_24iylhkm --
 ```
 
 程序在专用空闲 CARLA 会话上运行，采完后恢复地图和世界设置。`out/multicar_v2_mine_camera_check_*/report.md` 按车对比两档的确认像素、填充率、噪声与最终质量，标出摆位或相机不一致的配对。`comparison.jpg` 提供对应原图裁剪。每档的 `frames.jsonl` 及掩膜都保存在各自子目录。四车场、跨域和 ABSENT 不在此次机位诊断范围内。
+
+### 矿区有车复拍噪声对照
+
+以六车机位实拍归档为输入，沿用归档摆位、1536×1152 和矿区手动曝光锁。下面第二次调用在服务器实拍，结束时停在诊断报告。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate carla10 &&
+python -u run_multicar_v2_noise_check.py out/multicar_v2_mine_camera_check_mn0a5pbi &&
+python -u run_multicar_v2_noise_check.py out/multicar_v2_mine_camera_check_mn0a5pbi --capture
+```
+
+矿区按当前地图读回的风速和显式零风、同机位控制预热 16 帧和 3 帧组成对照。若地图默认风速已经为零，只比较两种时序。到达新机位的预热和每次五帧取中位数保持一致。每站先收集全车静止的短间隔和等间隔对照，再按正式流程逐车移走、拍两次空路、还原。各组 `pairs.json` 保存每辆车的四个 P95、两段实际帧差、位姿配对和正式质检结果。静止段先于移车段，组间依次采集，风速变化的结果可用于选择设置，云反光的归因仍需额外证据。
+
+城市用原分辨率和原控制间隔、候选分辨率和短间隔零风各重拍横幅 3+3，按原掩膜与对应比例的同一区域检查残余 ≤5%。矿区零风短间隔组重复七个难机位，并补齐八个独立高角机位。报告单列各车在仰角 ≥55° 的合格机位数。相同位置的重复观测只计一次。退出码 2 表示实拍结束、诊断条件仍有未通过项。优先查看新目录 `out/multicar_v2_noise_check_*/report.md`、两组 `banner.json` 和各组 `pairs.json`。
