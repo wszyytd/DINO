@@ -1,7 +1,7 @@
 """Pixel tests for CARLA v2. Unconfirmed pixels never enter an encoder mask."""
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 
 def difference(a, b):
@@ -16,15 +16,49 @@ def visibility(full, empty, restored, empty_repeat, mask, cfg):
     """Same camera, fixed actors and weather. Compare both counterfactual captures."""
     if mask.shape != full.shape[:2] or mask.dtype != bool:
         raise ValueError("invalid instance mask")
-    signal = np.minimum(difference(full, empty), difference(restored, empty_repeat))
-    noise = np.maximum(difference(full, restored), difference(empty, empty_repeat))
     outside = ~mask
     if not mask.any() or outside.sum() < cfg["min_background_pixels"]:
         return np.zeros_like(mask), {"status": "inconclusive", "reason": "too few control pixels"}
-    bg_drift = float(np.percentile(signal[outside], 95))
-    repeat_noise = float(np.percentile(noise[mask], 95))
+
+    def differences(a, b, c, d, background):
+        signal = np.minimum(difference(a, b), difference(c, d))
+        noise = np.maximum(difference(a, c), difference(b, d))
+        return (
+            signal,
+            noise,
+            float(np.percentile(signal[background], 95)),
+            float(np.percentile(noise[mask], 95)),
+        )
+
+    signal, noise, bg_drift, repeat_noise = differences(
+        full, empty, restored, empty_repeat, outside
+    )
+    audit = {}
+    support = mask
+    if (
+        cfg.get("noise_filter") == "box3_on_unstable_controls"
+        and max(bg_drift, repeat_noise) > cfg["max_control_p95"]
+    ):
+        # Smoothing can spread a neighbour's contrast onto an unchanged banner pixel.
+        # Require counterfactual contrast at the same original pixel as well.
+        support = mask & (signal > cfg["delta_floor"])
+        audit.update(filter="box3", raw_background_p95=bg_drift, raw_repeat_p95=repeat_noise)
+        images = (
+            np.asarray(Image.fromarray(x).filter(ImageFilter.BoxBlur(1)))
+            for x in (full, empty, restored, empty_repeat)
+        )
+        # The entire filter footprint must be background in a noise control.
+        background = (
+            np.asarray(Image.fromarray(outside.astype(np.uint8)).filter(ImageFilter.MinFilter(3)))
+            > 0
+        )
+        if background.sum() < cfg["min_background_pixels"]:
+            return np.zeros_like(mask), dict(
+                status="inconclusive", reason="too few filtered control pixels", **audit
+            )
+        signal, noise, bg_drift, repeat_noise = differences(*images, background=background)
     threshold = max(cfg["delta_floor"], bg_drift + 2)
-    confirmed = mask & (noise <= cfg["max_control_p95"]) & (signal > noise + threshold)
+    confirmed = support & (noise <= cfg["max_control_p95"]) & (signal > noise + threshold)
     unknown = 1 - float(confirmed.sum() / mask.sum())
     stable = max(bg_drift, repeat_noise) <= cfg["max_control_p95"]
     status = "inconclusive"
@@ -38,6 +72,7 @@ def visibility(full, empty, restored, empty_repeat, mask, cfg):
         background_p95=bg_drift,
         repeat_p95=repeat_noise,
         min_delta=threshold,
+        **audit,
     )
 
 

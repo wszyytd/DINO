@@ -86,6 +86,8 @@ def inspect_site(carla, world, index, anchor, scene, spec, pilot):
         "Sidewalk",
         "Parking",
     }
+    if scene["map"] == "Mine_01":
+        allowed.add("NONE")
     xyz = []
     footprints = []
     for x, y, yaw in xy_layout(anchor, scene, pilot):
@@ -100,6 +102,8 @@ def inspect_site(carla, world, index, anchor, scene, spec, pilot):
             if not hits:
                 raise ValueError("missing ground contact")
             hit = max(hits, key=lambda h: h.location.z)
+            if not anchor[2] - 5 <= hit.location.z <= anchor[2] + 4:
+                raise ValueError("ground hit outside the vertical ray")
             label = str(hit.label).split(".")[-1]
             if label not in allowed:
                 raise ValueError(f"unsuitable ground surface {label}")

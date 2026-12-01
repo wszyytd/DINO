@@ -1,14 +1,25 @@
 {
-  "schema": "multicar_v2_pilot_release_1",
+  "schema": "multicar_v2_pilot_release_2",
   "camera_attributes": {
     "exposure_mode": "manual",
-    "shutter_speed": 200,
+    "shutter_speed": 60,
     "iso": 100,
-    "fstop": 4,
+    "fstop": 1.4,
+    "exposure_compensation": 1.5,
     "gamma": 2.2,
     "motion_blur_intensity": 0
   },
   "warmup_ticks": 16,
+  "metering": {
+    "iso_trials": [100, 200, 400, 800, 1600, 3200, 6400, 12800, 50, 25],
+    "histogram_fixed_levels": [10, 8, 6, 4, 2, 1, 0.5, 0.25, 12, 14, 16],
+    "median_min": 90,
+    "median_max": 140,
+    "max_clipped_fraction": 0.02,
+    "max_luma_drift": 3,
+    "repeat_samples": 3
+  },
+  "visibility_noise_filter": "box3_on_unstable_controls",
   "burst": 5,
   "map_load_timeout_seconds": 240,
   "white": [

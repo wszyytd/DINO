@@ -197,6 +197,15 @@ def page(root, log):
         html.append("</section>")
     if log.get("error"):
         html.append(f"<p>{escape(log['error'])}</p>")
+    for proof in sorted(root.glob("*/exposure_*/meter.json")):
+        link = escape(proof.relative_to(root).as_posix())
+        html.append(f'<p><a href="{link}">曝光标定 · {link}</a></p>')
+    for img in sorted(root.rglob("failed_frames/*_rgb.png")):
+        link = escape(img.relative_to(root).as_posix())
+        raw = link.removesuffix("_rgb.png") + "_instance.png"
+        html.append(
+            f'<details><summary>失败帧 · {link}</summary><img loading="lazy" src="{link}"><img loading="lazy" src="{raw}"></details>'
+        )
     for f in log.get("partial_sheets", []):
         html.append(
             f'<details><summary>未验收 · {escape(f)}</summary><img loading="lazy" src="{escape(f)}"></details>'
@@ -211,6 +220,7 @@ def execute(carla, client, versions, spec, pilot, base, v1, root, log):
     if [(s["id"], len(s["cars"])) for s in (town, mine)] != [("v2_01", 4), ("v2_09", 6)]:
         raise ValueError("only the approved four- and six-car pilots are supported")
     cfg = base["capture"]
+    cfg["_exposure_locks"] = {}
 
     def record(name, result):
         log["gates"][name] = dict(passed=result["passed"])
@@ -291,7 +301,9 @@ def main(argv=None):
         camera_attributes=dict(pilot["camera_attributes"]),
         warmup_ticks=pilot["warmup_ticks"],
         burst=pilot["burst"],
+        metering=pilot["metering"],
     )
+    spec["visibility"]["noise_filter"] = pilot["visibility_noise_filter"]
     if args.validate:
         from dinoexp.v2_pilot_validation import audit
 
@@ -317,6 +329,7 @@ def main(argv=None):
         ROOT / spec["base_sensor_config"],
         Path(__file__),
         ROOT / "capture_multicar_v2.py",
+        ROOT / "dinoexp/search_capture.py",
         *sorted((ROOT / "dinoexp").glob("v2_*.py")),
     ]
     atomic_json(

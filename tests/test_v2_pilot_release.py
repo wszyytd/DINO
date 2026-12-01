@@ -50,11 +50,11 @@ def test_measured_paint_and_blue_fallback():
     assert not app.color_score(dict(views, green=(white, m)), V["resource_probe"])["green"]
 
 
-def ray_world(slope=0, wall=False):
+def ray_world(slope=0, wall=False, label="Terrain"):
     class World:
         def cast_ray(self, a, b):
             if a.x == b.x and a.y == b.y and a.z - b.z > 8:
-                return [NS(label="Terrain", location=NS(z=slope * a.x))]
+                return [NS(label=label, location=NS(z=slope * a.x))]
             return [NS(label="Walls")] if wall else []
 
     return World()
@@ -79,6 +79,21 @@ def test_terrain_measurements_and_separation(tmp_path):
     for obstacle, expected in [(ray_world(0.2), "slope"), (ray_world(wall=True), "corridor")]:
         with pytest.raises(ValueError, match=expected):
             inspect_site(carla, obstacle, 0, [0] * 6, mine, V, P)
+
+
+def test_none_label_is_map_specific_and_requires_geometry():
+    carla = NS(Location=NS)
+    town, mine = P["scenes"]
+    site = inspect_site(carla, ray_world(label="NONE"), 0, [0] * 6, mine, V, P)
+    assert len(site["footprints"]) == 6
+    assert all(len(foot["samples"]) == 5 for foot in site["footprints"])
+    for scene, world, error in (
+        (town, ray_world(label="NONE"), "unsuitable ground"),
+        (mine, ray_world(slope=0.20, label="NONE"), "slope"),
+        (mine, ray_world(wall=True, label="NONE"), "corridor"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            inspect_site(carla, world, 0, [0] * 6, scene, V, P)
 
 
 @pytest.mark.parametrize("flags", list(product((True, False), repeat=3)))
@@ -195,19 +210,13 @@ def test_counterfactual_foreground_and_preview(tmp_path, monkeypatch):
 
 
 def test_six_real_bodies_test_both_site_permutations(monkeypatch):
-    from dinoexp.v2_pilot_sites import xy_layout
+    from dinoexp.v2_pilot_validation import audit_mine
 
     scene = P["scenes"][1]
     sites = []
     for x in (0, 70):
         a = [x, 0, 0, 0, 0, 0]
-        sites.append(
-            dict(
-                index=x,
-                anchor=a,
-                poses=[[xx, yy, 0.45, 0, yaw, 0] for xx, yy, yaw in xy_layout(a, scene, P)],
-            )
-        )
+        sites.append(inspect_site(NS(Location=NS), ray_world(label="NONE"), x, a, scene, V, P))
     trials = []
 
     def sample(carla, world, owned, cfg, case, anchor, actor_poses):
@@ -231,6 +240,11 @@ def test_six_real_bodies_test_both_site_permutations(monkeypatch):
     rows = fit_pair(None, MagicMock(), scene, *sites, BASE, V, P)
     assert len(rows) == 2 and all(len(r["objects"]) == 6 and r["clearance_m"] > 0.65 for r in rows)
     assert trials[1][0] == sites[1]["poses"][1]
+    report = dict(main=sites[0], reference=sites[1], placement_trials=rows, separation_m=70)
+    audit_mine(report, BASE, P)
+    next(iter(rows[1]["objects"].values()))["pose"][3] = 15
+    with pytest.raises(ValueError, match="unstable ground placement"):
+        audit_mine(report, BASE, P)
 
 
 def test_coverage_keeps_independent_high_and_rejects_duplicate_rgb():

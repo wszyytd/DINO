@@ -11,6 +11,8 @@ from .dense_capture import managed_capture, occlusion_probe_pose
 from .multiscene_capture import atomic_json, read_json
 from .search_capture import calibrate, get_pair, place_camera, preflight, save_png, spawn_sensors
 from .search_episodes import instance_labels
+from .v2_exposure import WeatherCameras, measure, verify_settings
+from .v2_exposure import get_pair as diagnostic_pair
 from .v2_render_checks import contact_sheet, paint_response, visibility
 
 
@@ -28,17 +30,16 @@ def session(carla, world, cfg, directory):
             for name, value in cfg["weather"].items():
                 setattr(weather, name, value)
             world.set_weather(weather)
-            sensors, queues = spawn_sensors(carla, world, owned, cfg)
+            cameras = None
+            if "metering" in cfg:
+                cameras = WeatherCameras(carla, world, owned, cfg, directory)
+                sensors, queues = cameras.sensors, []
+            else:
+                sensors, queues = spawn_sensors(carla, world, owned, cfg)
             burst = cfg.get("burst", 1)
-            if burst > 1:
+            if burst > 1 and cameras is None:
                 actual = dict(sensors[0].attributes)
-                for attr, expected in cfg["camera_attributes"].items():
-                    if isinstance(expected, str):
-                        matches = actual.get(attr, "").lower() == expected
-                    else:
-                        matches = attr in actual and np.isclose(float(actual[attr]), expected)
-                    if not matches:
-                        raise ValueError(f"RGB sensor setting mismatch: {attr}={actual.get(attr)}")
+                verify_settings(actual, cfg["camera_attributes"])
                 atomic_json(
                     directory / "sensor.json",
                     dict(
@@ -50,18 +51,22 @@ def session(carla, world, cfg, directory):
                 )
 
             def photo(pose, tag):
+                if cameras is not None:
+                    cameras.ensure(pose)
+                active_queues = cameras.queues if cameras is not None else queues
+                read_pair = diagnostic_pair if cameras is not None else get_pair
                 place_camera(carla, sensors, pose)
-                pixels, raw, meta = get_pair(
-                    world, queues, pose, cfg, directory / "retries.jsonl", tag
+                pixels, raw, meta = read_pair(
+                    world, active_queues, pose, cfg, directory / "retries.jsonl", tag
                 )
                 photo.last_rgb = pixels
                 if burst == 1:
                     return pixels, raw, meta
                 images, frames = [pixels], [meta["rgb"]["frame"]]
                 for _ in range(burst - 1):
-                    pixels, raw, meta = get_pair(
+                    pixels, raw, meta = read_pair(
                         world,
-                        queues,
+                        active_queues,
                         pose,
                         dict(cfg, warmup_ticks=1),
                         directory / "retries.jsonl",
@@ -99,6 +104,41 @@ def frozen(carla, world, owned, blueprint, pose):
     vertices = actor.bounding_box.get_world_vertices(actual)
     center = np.mean([[v.x, v.y, v.z] for v in vertices], axis=0)
     return actor, actual, center, {}
+
+
+def calibrated_instances(world, carla, sensors, photo, center, anchor, geometry, cfg, directory):
+    if "metering" not in cfg:
+        return calibrate(world, carla, sensors, photo, center, anchor, geometry, cfg)
+    samples = {}
+
+    def snapshot(pose, tag):
+        image, raw, meta = photo(pose, tag)
+        samples[tag] = (photo.last_rgb, raw, meta["rgb"]["frame"])
+        return image, raw, meta
+
+    try:
+        return calibrate(world, carla, sensors, snapshot, center, anchor, geometry, cfg)
+    except (ValueError, TimeoutError) as error:
+        # get_pair archives invalid buffers directly. Mapping failures can also
+        # occur with valid buffers, e.g. when hiding a car changes no instance ID.
+        if samples:
+            folder = directory / "failed_frames"
+            folder.mkdir(exist_ok=True)
+            for tag, (rgb, raw, frame) in samples.items():
+                stem = f"{tag}_{frame}"
+                stats = measure(rgb, raw)
+                print(f"{stem}: {error}; {stats}", flush=True)
+                atomic_json(
+                    folder / (stem + ".json"),
+                    dict(
+                        reason=str(error),
+                        frame=frame,
+                        stats=stats,
+                        rgb=save_png(folder, folder / (stem + "_rgb.png"), rgb),
+                        instance=save_png(folder, folder / (stem + "_instance.png"), raw),
+                    ),
+                )
+        raise
 
 
 def crop(rgb, mask):
@@ -146,8 +186,16 @@ def one_blueprint(carla, world, cfg, rc, bp_id, attrs, directory, anchor, *, sco
             for key, value in extra.items():
                 bp.set_attribute(key, value)
             actor, tf, center, _ = frozen(carla, world, owned, bp, anchor)
-            mapping = calibrate(
-                world, carla, sensors, photo, center, anchor, {"car": (actor, tf, center, {})}, cfg
+            mapping = calibrated_instances(
+                world,
+                carla,
+                sensors,
+                photo,
+                center,
+                anchor,
+                {"car": (actor, tf, center, {})},
+                cfg,
+                directory,
             )
             for angle in rc["angles"]:
                 pose = camera_pose(center, anchor[4], angle, 22, 12)
@@ -248,8 +296,8 @@ def banner_regression(carla, world, cfg, v2, root, archive, original_frames):
             bp.set_attribute("color", car["color"])
             geometry[uid] = frozen(carla, world, owned, bp, car["pose"])
         center = np.mean([item[2] for item in geometry.values()], axis=0)
-        mapping = calibrate(
-            world, carla, sensors, photo, center, case["anchor"]["pose"], geometry, cfg
+        mapping = calibrated_instances(
+            world, carla, sensors, photo, center, case["anchor"]["pose"], geometry, cfg, directory
         )
         for group in ("positive", "negative"):
             for frame, label in v2["regression"][group]:

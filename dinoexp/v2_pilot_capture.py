@@ -13,10 +13,10 @@ from .dense_capture import managed_capture
 from .multicar_capture import placement
 from .multicar_descent_orbit import quality, relative_azimuth, rotation, projected_points
 from .multiscene_capture import atomic_json
-from .search_capture import calibrate, save_png, spawn_scene, vehicle_tags
+from .search_capture import save_png, spawn_scene, vehicle_tags
 from .search_episodes import append_row, instance_labels, recognition_quality
 from .v2_pilot_sites import clearance_survey, trajectory
-from .v2_probe import session, crop
+from .v2_probe import calibrated_instances, session, crop
 from .v2_queries import check_query
 from .v2_render_checks import contact_sheet, visibility
 
@@ -279,7 +279,9 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
             if len(objs) > 1:
                 placement(objs, base)
             center = np.mean([o["center"] for o in objs.values()], axis=0)
-            mapping = calibrate(world, carla, sensors, photo, center, site["anchor"], geo, cfg)
+            mapping = calibrated_instances(
+                world, carla, sensors, photo, center, site["anchor"], geo, cfg, directory
+            )
             tags = vehicle_tags(carla, mapping)
             scene_info["objects"][phase] = dict(
                 objects=objs,
@@ -388,7 +390,8 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
                         query(item, uid, row["stage"])
         geo = relocate(carla, world, geo, ref, cfg)
         weather = world.get_weather()
-        for k, v in v2["weather"][scene["ref_weather"]].items():
+        cfg["weather"].update(v2["weather"][scene["ref_weather"]])
+        for k, v in cfg["weather"].items():
             setattr(weather, k, v)
         world.set_weather(weather)
         env = setup(geo, ref, "cross_ref")

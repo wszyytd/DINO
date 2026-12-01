@@ -1,6 +1,7 @@
 """Rebuild clean streams from saved pixels, verify identities and gate evidence offline."""
 
 from collections import Counter
+from itertools import combinations
 import math
 
 import numpy as np
@@ -12,6 +13,103 @@ from .search_episodes import instance_labels, json_rows
 from .v2_pilot_capture import admit
 from .v2_queries import check_query
 from .v2_render_checks import visibility
+from .v2_exposure import measure, settings_to_try, stable, verify_settings
+from .multicar_capture import placement
+
+
+def audit_mine(sites, base, pilot):
+    trials = sites.get("placement_trials", [])
+    if len(trials) != 2:
+        raise ValueError("missing six-car ground trials")
+    for key, trial in zip(("main", "reference"), trials, strict=True):
+        site = sites[key]
+        if (
+            len(site["footprints"]) != 6
+            or len(trial["objects"]) != 6
+            or site["index"] != trial["index"]
+        ):
+            raise ValueError("mine site and physical trial differ")
+        heights = []
+        for foot in site["footprints"]:
+            samples = foot["samples"]
+            if len(samples) != 5 or not np.isfinite([s[:3] for s in samples]).all():
+                raise ValueError("incomplete mine ground samples")
+            for a, b in combinations(samples, 2):
+                slope = math.degrees(math.atan2(abs(a[2] - b[2]), math.dist(a[:2], b[:2])))
+                if slope > pilot["max_footprint_slope_deg"]:
+                    raise ValueError("excessive mine ground slope")
+            heights.extend(s[2] for s in samples)
+        if max(heights) - min(heights) > pilot["max_site_relief_m"]:
+            raise ValueError("excessive mine ground relief")
+        clearance = placement(trial["objects"], base)
+        if (
+            not math.isclose(clearance, trial["clearance_m"])
+            or trial["min_image_margin"] < base["path"]["frame_margin"]
+        ):
+            raise ValueError("six-car clearance or camera margin mismatch")
+    separation = math.dist(sites["main"]["anchor"][:2], sites["reference"]["anchor"][:2])
+    if not math.isclose(separation, sites["separation_m"]) or separation < 65:
+        raise ValueError("mine separation mismatch")
+
+
+def audit_exposures(root, config, asset):
+    spec, base, pilot = config["v2"], config["base"]["capture"], config["pilot"]
+    mine = pilot["scenes"][1]
+
+    def light(key):
+        return base["weather"] | spec["weather"][key]
+
+    expected = {"banner": (pilot["scenes"][0]["map"], [base["weather"]])}
+    expected.update(
+        {f"paint_{bp}": (mine["map"], [light(mine["weather"])]) for bp in pilot["fleet"]}
+    )
+    for scene in pilot["scenes"]:
+        main = light(scene["weather"])
+        expected[scene["id"]] = (scene["map"], [main, main | spec["weather"][scene["ref_weather"]]])
+    verified = {}
+    allowed = list(settings_to_try(pilot["camera_attributes"], pilot["metering"]))
+    for directory, (map_name, weathers) in expected.items():
+        locks = read_json(root / directory / "sensor.json")["locks"]
+        if [lock["weather"] for lock in locks] != weathers:
+            raise ValueError(f"{directory}: missing or incorrect weather lock")
+        for lock in locks:
+            key = (map_name, tuple(sorted(lock["weather"].items())))
+            settings = lock["settings"]
+            if settings not in allowed:
+                raise ValueError("unapproved exposure settings")
+            if lock["map"].rsplit("/", 1)[-1] != map_name:
+                raise ValueError("incorrect exposure map")
+            verify_settings(lock["actual"], settings)
+            filename = checked_path(root, lock["proof"])
+            if key in verified:
+                if verified[key] != (settings, filename):
+                    raise ValueError("a map/weather group changed exposure")
+                continue
+            proof = read_json(filename)
+            passed = [trial for trial in proof["trials"] if trial["passed"]]
+            if (
+                not proof["passed"]
+                or len(passed) != 1
+                or proof["weather"] != lock["weather"]
+                or proof["map"] != lock["map"]
+                or passed[0]["settings"] != settings
+                or proof["policy"] != pilot["metering"]
+            ):
+                raise ValueError("exposure lock lacks a matching measurement")
+            verify_settings(passed[0]["actual"], settings)
+            samples, frames = [], []
+            for row in passed[0]["samples"]:
+                stats = measure(
+                    asset(row["rgb"], filename.parent), asset(row["instance"], filename.parent)
+                )
+                if stats != row["stats"]:
+                    raise ValueError("exposure statistics differ from saved pixels")
+                samples.append(stats)
+                frames.append(row["frame"])
+            if frames != sorted(set(frames)) or not stable(samples, pilot["metering"]):
+                raise ValueError("unstable or incorrectly exposed reference")
+            verified[key] = (settings, filename)
+    return len(verified)
 
 
 def audit(root, log):
@@ -28,6 +126,7 @@ def audit(root, log):
         with Image.open(p) as im:
             return np.asarray(im).copy()
 
+    weather_groups = audit_exposures(root, config, asset) if "metering" in pilot else None
     proofs = read_json(root / "banner.json")
     expected = [
         (f, "scene_07:" + c, g)
@@ -85,6 +184,8 @@ def audit(root, log):
         main = sc["objects"]["main"]["objects"]
         ref = sc["objects"]["cross_ref"]["objects"]
         sites = read_json(root / (sid + "_survey.json"))
+        if s["map"] == "Mine_01" and "metering" in pilot:
+            audit_mine(sites, base, pilot)
         if (
             not sites["passed"]
             or math.dist(sites["main"]["anchor"][:2], sites["reference"]["anchor"][:2]) < 65
@@ -196,6 +297,8 @@ def audit(root, log):
             )
         )
     result = dict(complete=True, files_verified=len(seen), scenes=2, human_review="pending")
+    if weather_groups is not None:
+        result["verified_exposures"] = weather_groups
     atomic_json(root / "splits.json", splits)
     atomic_json(
         root / "dataset_manifest.json",
