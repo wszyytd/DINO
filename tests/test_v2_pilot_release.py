@@ -194,7 +194,7 @@ def test_counterfactual_foreground_and_preview(tmp_path, monkeypatch):
     actor.get_transform.return_value = tf
     monkeypatch.setattr("dinoexp.v2_pilot_capture.as_transform", lambda *a: tf)
     cfg = BASE["quality"] | dict(min_pixels=dict(orbit=100))
-    obs, keep = annotation(
+    obs, keep, restored = annotation(
         None,
         None,
         photo,
@@ -216,6 +216,7 @@ def test_counterfactual_foreground_and_preview(tmp_path, monkeypatch):
         "orbit",
     )
     assert obs["quality"]["eligible"] and np.array_equal(m, keep)
+    assert np.array_equal(restored, a)
     Image.fromarray(a).save(tmp_path / "main.png")
     sheets = preview(
         tmp_path,

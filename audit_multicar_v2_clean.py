@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
@@ -14,7 +15,7 @@ from dinoexp.core import checked_path
 from dinoexp.local_pairs import sha256
 from dinoexp.multiscene_capture import read_json
 from dinoexp.search_episodes import json_rows
-from dinoexp.v2_render_checks import difference, visibility
+from dinoexp.v2_render_checks import can_reuse_restored, contact_sheet, difference, visibility
 
 
 STAGES = {
@@ -113,6 +114,29 @@ def noise_parts(images, mask, filtered):
     ]
 
 
+def station_controls(root, row):
+    full = pixels(root, row["median"])
+    before, before_asset = full, row["median"]
+    for uid, obj in sorted(
+        row["objects"].items(), key=lambda pair: pair[1]["control_frames"][0][0]
+    ):
+        if (
+            row.get("visibility_protocol") == "adjacent_restore_v1"
+            and obj["occupied_control"] != before_asset
+        ):
+            raise ValueError(f"{uid}: adjacent control asset mismatch")
+        comp = obj["comparison"]
+        empty, restored, repeat = [
+            pixels(root, comp[k]) for k in ("empty", "restored", "empty_repeat")
+        ]
+        mask = pixels(root, obj["raw_mask"]) > 0
+        yield uid, obj, full, before, empty, restored, repeat, mask
+        if can_reuse_restored(obj["visibility"]):
+            before, before_asset = restored, comp["restored"]
+        else:
+            before, before_asset = full, row["median"]
+
+
 def rgb_comparisons(root, rows, station_ids, cfg):
     by_id = {row["state_id"]: row for row in rows}
     missing = set(station_ids) - by_id.keys()
@@ -124,19 +148,12 @@ def rgb_comparisons(root, rows, station_ids, cfg):
     )
     for station in station_ids:
         row = by_id[station]
-        full = pixels(root, row["median"])
-        before = full
-        # JSON object key order is not a capture-order guarantee.
-        objects = sorted(row["objects"].items(), key=lambda item: item[1]["control_frames"][0][0])
-        for uid, obj in objects:
-            comp, saved = obj["comparison"], obj["visibility"]
-            empty, restored, repeat = [
-                pixels(root, comp[k]) for k in ("empty", "restored", "empty_repeat")
-            ]
-            mask = pixels(root, obj["raw_mask"]) > 0
+        for uid, obj, full, before, empty, restored, repeat, mask in station_controls(root, row):
+            saved = obj["visibility"]
+            occupied = before if row.get("visibility_protocol") else full
             if "repeat_p95" in saved:
                 parts = noise_parts(
-                    (full, empty, restored, repeat), mask, saved.get("filter") == "box3"
+                    (occupied, empty, restored, repeat), mask, saved.get("filter") == "box3"
                 )
                 if not math.isclose(parts[-1], saved["repeat_p95"], abs_tol=1e-6):
                     raise ValueError(f"{station}/{uid}: archived repeat noise differs")
@@ -150,12 +167,110 @@ def rgb_comparisons(root, rows, station_ids, cfg):
                     adjacent.get("repeat_p95", "—"),
                     adjacent.get("status", "unavailable"),
                 )
-            before = None if saved.get("reason") else restored
+
+
+def replay_adjacent(root, rows, cfg):
+    """Shadow the new capture rule using archived images, including the original source RGB."""
+    from dinoexp.v2_probe import crop
+
+    rule = cfg["base"]["quality"]
+    items, cards = [], []
+    directory = Path(tempfile.mkdtemp(prefix="multicar_v2_adjacent_", dir=root.resolve().parent))
+    print(f"Offline replay: {directory}", flush=True)
+    for row in rows:
+        stage = row["stage"]
+        if stage not in STAGES:
+            continue
+        photo = pixels(root, dict(path=row["image_path"], sha256=row["rgb_sha256"]))
+        for uid, obj, _full, before, empty, restored, repeat, mask in station_controls(root, row):
+            raw, saved = obj["raw_quality"], obj["visibility"]
+            if np.count_nonzero(mask) != raw["visible_pixels"]:
+                raise ValueError(f"{row['state_id']}/{uid}: raw mask area mismatch")
+            keep, qa = visibility(
+                before, empty, restored, repeat, mask, cfg["v2"]["visibility"], source=photo
+            )
+            if saved.get("reason") == "removal or restore did not reproduce the mask and pose":
+                keep[:] = False
+                qa.update(status="inconclusive", reason=saved["reason"])
+            floor = rule["min_pixels"][STAGES[stage]]
+            count = int(keep.sum())
+            blockers = other_blockers(raw, qa, rule["min_fill"])
+            if raw["visible_pixels"] < floor:
+                blockers.append("raw_px")
+            if count < floor:
+                blockers.append("confirmed_px")
+            eligible = not blockers
+            items.append(
+                dict(
+                    stage=stage,
+                    frame=row["state_id"],
+                    uid=uid,
+                    visibility=qa,
+                    old_status=saved["status"],
+                    old_clean=obj["quality"]["eligible"],
+                    clean=eligible,
+                    raw_px=raw["visible_pixels"],
+                    confirmed_px=count,
+                    blockers=blockers,
+                    azimuth=obj["azimuth"] % 360,
+                    elevation=obj["elevation"],
+                )
+            )
+            if mask.any() and raw["mask_fill_ratio"] < rule["min_fill"]:
+                label = f"{row['state_id']} {uid} fill={raw['mask_fill_ratio']:.3f}"
+                cards.append((label, crop(photo, mask).copy()))
+        print(f"  {row['state_id']}", flush=True)
+    summary = []
+    for stage in STAGES:
+        for uid in sorted({r["uid"] for r in items if r["stage"] == stage}):
+            obs = [r for r in items if (r["stage"], r["uid"]) == (stage, uid)]
+            hits = [r for r in obs if r["clean"]]
+            gap = azimuth_gap(hits)
+            summary.append(
+                dict(
+                    stage=stage,
+                    uid=uid,
+                    frames=len(obs),
+                    old_clean=sum(r["old_clean"] for r in obs),
+                    clean=len(hits),
+                    visibility_passed=sum(r["visibility"]["status"] == "passed" for r in obs),
+                    max_gap_deg=gap,
+                    meets_coverage=coverage(hits, stage, len(obs), rule, cfg["pilot"]),
+                    rescued=[r["frame"] for r in hits if not r["old_clean"]],
+                    lost=[r["frame"] for r in obs if r["old_clean"] and not r["clean"]],
+                )
+            )
+    if cards:
+        contact_sheet(directory / "low_fill.jpg", cards)
+    (directory / "replay.json").write_text(
+        json.dumps(dict(summary=summary, observations=items), indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+    print("stage car archived_clean replay_clean visibility_passed N max_gap_deg coverage")
+    for s in summary:
+        print(
+            s["stage"],
+            s["uid"],
+            s["old_clean"],
+            s["clean"],
+            s["visibility_passed"],
+            s["frames"],
+            round(s["max_gap_deg"], 1),
+            s["meets_coverage"],
+        )
+    return directory
 
 
 def min_median(items, key):
     values = [r[key] for r in items if r[key] is not None]
     return f"{min(values):g}/{median(values):g}" if values else "—"
+
+
+def azimuth_gap(hits):
+    angles = sorted(r["azimuth"] % 360 for r in hits)
+    if not angles:
+        return 360
+    return max(b - a for a, b in zip(angles, angles[1:] + [angles[0] + 360], strict=True))
 
 
 def coverage(hits, stage, total, base, pilot):
@@ -165,14 +280,17 @@ def coverage(hits, stage, total, base, pilot):
         return sum(r["elevation"] >= 55 for r in hits) >= pilot["min_high_clean_per_car"]
     if not hits or len(hits) < total * base["min_clean_fraction"]:
         return False
-    angles = sorted(r["azimuth"] for r in hits)
-    gap = max(b - a for a, b in zip(angles, angles[1:] + [angles[0] + 360], strict=True))
-    return stage == "descent" or gap <= base["max_clean_gap_deg"]
+    return stage == "descent" or azimuth_gap(hits) <= base["max_clean_gap_deg"]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
+    parser.add_argument(
+        "--replay-adjacent",
+        action="store_true",
+        help="recompute clean masks and per-car coverage from all saved controls into a new report",
+    )
     parser.add_argument("--scene", choices=("v2_09", "v2_01"), default="v2_09")
     parser.add_argument(
         "--frames", type=Path, help="explicit frames.jsonl for a metadata-only copy"
@@ -195,6 +313,10 @@ def main():
     grouped = groups(rows, rule)
     if args.verify_masks:
         verify_masks(args.run, rows)
+    if args.replay_adjacent:
+        replay_adjacent(args.run, rows, cfg)
+        if not args.rgb_stations:
+            return
     for name, key in (("paint.json", "chosen"), ("v2_09_survey.json", "separation_m")):
         path = args.run / name
         if path.exists():

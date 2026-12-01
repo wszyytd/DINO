@@ -12,7 +12,7 @@ def difference(a, b):
     return np.abs(a.astype(np.int16) - b.astype(np.int16)).max(axis=2)
 
 
-def visibility(full, empty, restored, empty_repeat, mask, cfg):
+def visibility(full, empty, restored, empty_repeat, mask, cfg, *, source=None):
     """Same camera, fixed actors and weather. Compare both counterfactual captures."""
     if mask.shape != full.shape[:2] or mask.dtype != bool:
         raise ValueError("invalid instance mask")
@@ -35,13 +35,18 @@ def visibility(full, empty, restored, empty_repeat, mask, cfg):
     )
     audit = {}
     support = mask
+    if source is not None:
+        # A near-time control certifies the vehicle, but the mask will be applied to
+        # the published station RGB. Require contrast at that same original pixel.
+        support = mask & (difference(source, empty) > cfg["delta_floor"])
+        support &= difference(source, empty_repeat) > cfg["delta_floor"]
     if (
         cfg.get("noise_filter") == "box3_on_unstable_controls"
         and max(bg_drift, repeat_noise) > cfg["max_control_p95"]
     ):
         # Smoothing can spread a neighbour's contrast onto an unchanged banner pixel.
         # Require counterfactual contrast at the same original pixel as well.
-        support = mask & (signal > cfg["delta_floor"])
+        support = support & (signal > cfg["delta_floor"])
         audit.update(filter="box3", raw_background_p95=bg_drift, raw_repeat_p95=repeat_noise)
         images = (
             np.asarray(Image.fromarray(x).filter(ImageFilter.BoxBlur(1)))
@@ -74,6 +79,11 @@ def visibility(full, empty, restored, empty_repeat, mask, cfg):
         min_delta=threshold,
         **audit,
     )
+
+
+def can_reuse_restored(audit):
+    # Optical uncertainty alone does not imply that the actor failed to return.
+    return audit.get("restore_iou", 0) >= 0.99 and not audit.get("reason")
 
 
 def paint_response(samples, cfg):

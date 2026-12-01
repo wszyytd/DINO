@@ -102,3 +102,19 @@ python -u capture_multicar_v2.py --stage probe
 
 1. 查探测表与横幅回归，确定可用车型、可分辨难对和 Pilot 地图/车位，锁定两场清单。
 2. 仅采两场，交付候选/参考实例与无目标对照、四段轨迹与换域原图、遮挡对照拼图以及按车/轨迹的质量和覆盖报告。再次停下，人工检查后决定是否放开全量。
+
+## 矿区六车的离线复核
+
+首辆车的有车对照使用本站的初始中位图。后续每辆车使用上一辆移回原位后的中位图。上一辆的恢复检查失败时，回退到本站初始中位图。每车记录实际使用的对照文件和哈希，验收按实拍帧号重建顺序。确认前景还要求发布的原始 RGB 在同一像素上与两张空路图都有差异。
+
+在服务器读取旧 Pilot 的全部归档 PNG，复算可见性、确认面积及每车分阶段的数量与角度覆盖，可以执行
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate carla10 &&
+python -u audit_multicar_v2_clean.py out/multicar_v2_pilot_24iylhkm --replay-adjacent
+```
+
+输出位于同级新目录 `multicar_v2_adjacent_*`。`replay.json` 包含逐帧噪声、确认面积、变为可用和失去资格的帧号，以及各车的覆盖判定。`low_fill.jpg` 在存在低填充率观测时展示这些车的带背景裁图。该命令仅使用服务器磁盘与 CPU，可在 CARLA 关闭时运行。旧批次缺少 ABSENT 阶段，整场回放只评估已拍阶段。

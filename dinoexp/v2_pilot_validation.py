@@ -13,7 +13,7 @@ from .multiscene_capture import atomic_json, read_json
 from .search_episodes import instance_labels, json_rows
 from .v2_pilot_capture import admit
 from .v2_queries import check_query
-from .v2_render_checks import visibility
+from .v2_render_checks import can_reuse_restored, visibility
 from .v2_exposure import measure, settings_to_try, stable, verify_settings
 from .multicar_capture import placement
 
@@ -295,7 +295,10 @@ def audit(root, log):
             raise ValueError(str(counts["errors"]))
         streams = {u: [] for u in main}
         for row in rows:
-            asset(dict(path=row["image_path"], sha256=row["rgb_sha256"]))
+            original = asset(dict(path=row["image_path"], sha256=row["rgb_sha256"]))
+            protocol = row.get("visibility_protocol")
+            if protocol not in (None, "adjacent_restore_v1"):
+                raise ValueError("unknown station visibility protocol")
             median = asset(row["median"])
             masks = asset(row["raw_instance"])
             first = next(iter(row["objects"])).split(":")[-1]
@@ -306,21 +309,39 @@ def audit(root, log):
             if row["objects"].keys() != raw_masks.keys():
                 raise ValueError("instance set mismatch")
             ignore = asset(row["ignore_mask"]) > 0
-            for uid, o in row["objects"].items():
+            before, before_asset = median, row["median"]
+            ordered = row["objects"].items()
+            if protocol:
+                ordered = sorted(ordered, key=lambda pair: pair[1]["control_frames"][0][0])
+            for uid, o in ordered:
+                if o.get("occupied_control") != (before_asset if protocol else None):
+                    raise ValueError(
+                        "occupied control does not match the preceding verified restore"
+                    )
                 raw = asset(o["raw_mask"]) > 0
                 if not np.array_equal(raw, raw_masks[uid]):
                     raise ValueError("raw mask/calibration mismatch")
                 inp = {k: asset(v) for k, v in o["comparison"].items()}
                 keep, qa = visibility(
-                    median,
+                    before,
                     inp["empty"],
                     inp["restored"],
                     inp["empty_repeat"],
                     raw,
                     spec["visibility"],
+                    source=original if protocol else None,
                 )
+                if protocol and can_reuse_restored(o["visibility"]):
+                    before, before_asset = inp["restored"], o["comparison"]["restored"]
+                else:
+                    before, before_asset = median, row["median"]
                 saved = asset(o["mask"]) > 0
-                if o["visibility"]["status"] == "inconclusive":
+                if (
+                    o["visibility"].get("reason")
+                    == "removal or restore did not reproduce the mask and pose"
+                ):
+                    if o["visibility"]["status"] != "inconclusive":
+                        raise ValueError("failed restore certified as visible")
                     keep = np.zeros_like(raw)
                 elif qa["status"] != o["visibility"]["status"]:
                     raise ValueError("visibility status mismatch")

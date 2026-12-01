@@ -95,6 +95,7 @@ def test_rgb_comparison_replays_stored_controls_in_capture_order(tmp_path, capsy
         assets[k] = dict(path=path.name, sha256=audit.sha256(path))
     _, qa = audit.visibility(full, empty, restored, empty, mask, cfg)
     assert qa["status"] == "inconclusive"
+    qa["restore_iou"] = 1.0
     item = dict(
         raw_mask=assets["raw_mask"],
         visibility=qa,
@@ -111,3 +112,47 @@ def test_rgb_comparison_replays_stored_controls_in_capture_order(tmp_path, capsy
     result = capsys.readouterr().out.splitlines()
     assert result[-2].endswith("inconclusive") and result[-1].endswith("passed")
     assert result[-1].startswith("station B 22.00 0.00 22.00")
+    prior = dict(row["objects"]["A"]["visibility"])
+    row["objects"]["A"]["visibility"] = dict(
+        prior, reason="removal or restore did not reproduce the mask and pose"
+    )
+    controls = list(audit.station_controls(tmp_path, row))
+    assert np.array_equal(controls[-1][3], full)
+    row["objects"]["A"]["visibility"] = prior
+
+    # Use the canonical image that will actually be encoded to check a partly
+    # hidden foreground. The newer occupied frame alone would certify those pixels.
+    source = full.copy()
+    source[12:32] = 0
+    Image.fromarray(source).save(tmp_path / "source.png")
+    row.update(
+        stage="cross_ref", image_path="source.png", rgb_sha256=audit.sha256(tmp_path / "source.png")
+    )
+    for o in row["objects"].values():
+        o.update(
+            azimuth=0,
+            elevation=30,
+            quality=dict(eligible=False),
+            raw_quality=dict(
+                visible_pixels=int(mask.sum()),
+                touches_boundary=False,
+                projected_in_frame_ratio=1,
+                mask_fill_ratio=0.75,
+            ),
+        )
+    cfg_all = dict(
+        v2=dict(visibility=cfg), base=dict(quality=RULE), pilot=dict(min_high_clean_per_car=3)
+    )
+    path = audit.replay_adjacent(tmp_path, [row], cfg_all)
+    data = audit.read_json(path / "replay.json")
+    a, b = data["observations"]
+    assert a["visibility"]["status"] == "inconclusive"
+    assert b["visibility"]["status"] == "rejected"
+    assert b["confirmed_px"] == mask.sum() // 2 and not b["clean"]
+    assert all(not s["meets_coverage"] for s in data["summary"])
+
+    row["visibility_protocol"] = "adjacent_restore_v1"
+    row["objects"]["A"]["occupied_control"] = assets["full"]
+    row["objects"]["B"]["occupied_control"] = assets["full"]
+    with pytest.raises(ValueError, match="asset mismatch"):
+        list(audit.station_controls(tmp_path, row))

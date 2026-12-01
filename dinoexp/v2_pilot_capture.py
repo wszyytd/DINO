@@ -18,7 +18,7 @@ from .search_episodes import append_row, instance_labels, recognition_quality
 from .v2_pilot_sites import clearance_survey, trajectory
 from .v2_probe import calibrated_instances, session, crop
 from .v2_queries import check_query
-from .v2_render_checks import contact_sheet, visibility
+from .v2_render_checks import can_reuse_restored, contact_sheet, visibility
 
 
 def records(geometry):
@@ -86,6 +86,8 @@ def annotation(
     tags,
     uid,
     stage,
+    *,
+    source=None,
 ):
     hidden = occlusion_probe_pose(pose_values(tf), pose)
     try:
@@ -97,7 +99,9 @@ def annotation(
     restored, raw, m3 = photo(pose, stem + "_restored")
     back = instance_labels(raw, mapping, tags)[0][uid]
     remaining = instance_labels(removed, mapping, tags)[0][uid]
-    confirmed, audit = visibility(full, empty, restored, repeat, mask, visibility_cfg)
+    confirmed, audit = visibility(
+        full, empty, restored, repeat, mask, visibility_cfg, source=source
+    )
     iou = float((mask & back).sum() / max(1, (mask | back).sum()))
     if mask.any() and (
         iou < 0.99
@@ -135,21 +139,25 @@ def annotation(
     }
     ray = (np.asarray(pose[:3]) - obj["center"]) @ rotation(obj["pose"])
     ray = ray / np.linalg.norm(ray)
-    return dict(
-        instance_uid=uid,
-        pose=obj["pose"],
-        center=obj["center"],
-        body_direction=ray.tolist(),
-        azimuth=relative_azimuth(pose, obj["center"], obj["pose"][4]),
-        elevation=math.degrees(math.asin(float(np.clip(ray[2], -1, 1)))),
-        raw_mask=png("raw_mask", mask.astype("uint8") * 255),
-        mask=png("mask", confirmed.astype("uint8") * 255),
-        quality=dict(q, confirmed_pixels=confirmed_pixels),
-        raw_quality=raw_quality,
-        visibility=dict(audit, restore_iou=iou),
-        comparison=measurements,
-        control_frames=[m["burst_frames"] for m in (m1, m2, m3)],
-    ), confirmed
+    return (
+        dict(
+            instance_uid=uid,
+            pose=obj["pose"],
+            center=obj["center"],
+            body_direction=ray.tolist(),
+            azimuth=relative_azimuth(pose, obj["center"], obj["pose"][4]),
+            elevation=math.degrees(math.asin(float(np.clip(ray[2], -1, 1)))),
+            raw_mask=png("raw_mask", mask.astype("uint8") * 255),
+            mask=png("mask", confirmed.astype("uint8") * 255),
+            quality=dict(q, confirmed_pixels=confirmed_pixels),
+            raw_quality=raw_quality,
+            visibility=dict(audit, restore_iou=iou),
+            comparison=measurements,
+            control_frames=[m["burst_frames"] for m in (m1, m2, m3)],
+        ),
+        confirmed,
+        restored,
+    )
 
 
 def shuffled_cars(scene, v2):
@@ -303,9 +311,10 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
             inst = save_png(root, folder / "instance.png", raw)
             masks, ignore = instance_labels(raw, mapping, tags)
             lanes = {}
+            before, before_asset = full, median
             for uid, obj in objs.items():
                 actor, tf, *_ = geo[uid]
-                record, filtered = annotation(
+                record, filtered, restored = annotation(
                     carla,
                     world,
                     photo,
@@ -316,7 +325,7 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
                     root,
                     pose,
                     uid.split(":")[-1],
-                    full,
+                    before,
                     masks[uid],
                     obj,
                     actor,
@@ -325,10 +334,17 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
                     tags,
                     uid,
                     stage,
+                    source=original,
                 )
+                record["occupied_control"] = before_asset
+                if can_reuse_restored(record["visibility"]):
+                    before, before_asset = restored, record["comparison"]["restored"]
+                else:
+                    before, before_asset = full, median
                 ignore |= masks[uid] & ~filtered
                 lanes[uid] = record
             item = dict(
+                visibility_protocol="adjacent_restore_v1",
                 state_id=stem,
                 stage=stage,
                 step=len(rows),
