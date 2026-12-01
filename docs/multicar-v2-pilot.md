@@ -2,6 +2,23 @@
 
 ## 已确认的两场 Pilot
 
+服务器输出 `out/multicar_v2_pilot_7_a2xzcw` 已记录横幅闸门通过。针对从 Town 切往矿区时读回 Town 的情况，可以先做空载探针，再用旧横幅接续试采。在空闲 CARLA 实例上执行以下命令。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate carla10 &&
+python -u run_multicar_v2_pilot.py --test-switch Mine_01 &&
+python -u run_multicar_v2_pilot.py --reuse-banner out/multicar_v2_pilot_7_a2xzcw
+```
+
+探针只切图，结束时恢复起始地图和世界设置。若起点已经是矿区，终端会显示 `already_active`，本次只能确认当前地图。真实切换的耗时取决于 UE 加载时间，单次切图的配置预算为 240 秒。程序等待新帧并重新读取地图名，遇到旧地图会用新的客户端连接复核。超时后对照 CarlaUnreal 终端同一时段的地图加载及 travel 日志；重新启动专用实例后，可直接重复最后一条命令。
+
+接续会创建新输出目录，核对源运行的采集协议、六个归档样例、测光证据、图像哈希，重新计算每张的遮挡判定与标注块残余。通过后首先勘测矿区和实拍车漆，随后采六车、四车两场。来源写入 `run.json` 的 `verified_banner_source`，切换观测写入 `map_switch.jsonl`。若服务端允许直接从 Mine_01 启动，接续同样可以从矿区开始。
+
+### 从头运行
+
 配车与机位已确认。服务器在独占、空闲的 CARLA 0.10.0 会话执行下列命令。程序会加载 Town10HD_Opt 和 Mine_01，结束或抛出异常时恢复入口地图、天气、世界设置和观察者位置。加载地图会创建新的模拟器 episode。
 
 ```bash

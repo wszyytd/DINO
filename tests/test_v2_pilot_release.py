@@ -97,13 +97,25 @@ def test_none_label_is_map_specific_and_requires_geometry():
 
 
 @pytest.mark.parametrize("flags", list(product((True, False), repeat=3)))
-def test_gate_orchestration(flags, monkeypatch, tmp_path):
+@pytest.mark.parametrize("reuse", [False, True])
+def test_gate_orchestration(flags, reuse, monkeypatch, tmp_path):
     passed, navigable, painted = flags
     mock_world = MagicMock()
     monkeypatch.setattr(app, "restore_map", lambda *a: nullcontext())
-    monkeypatch.setattr(app, "switch", lambda *a: mock_world)
+    switched = []
+
+    def switch(client, name, timeout):
+        switched.append(name)
+        return mock_world
+
+    monkeypatch.setattr(app, "switch", switch)
     monkeypatch.setattr(app, "archive_inputs", lambda *a: ({}, {}))
-    monkeypatch.setattr(app, "banner_regression", lambda *a: dict(passed=passed))
+
+    def banner(*args):
+        assert not reuse
+        return dict(passed=passed)
+
+    monkeypatch.setattr(app, "banner_regression", banner)
     monkeypatch.setattr(
         app, "survey", lambda *a: dict(passed=navigable, main=dict(poses=[[0] * 6]))
     )
@@ -120,9 +132,13 @@ def test_gate_orchestration(flags, monkeypatch, tmp_path):
     monkeypatch.setattr(app, "scene_run", capture)
     monkeypatch.setattr("dinoexp.v2_pilot_validation.audit", lambda *_: True)
     log = dict(gates={}, scenes=[])
+    if reuse:
+        log["verified_banner_source"] = {"source": "copied and audited"}
     app.execute(None, None, ["0.10.0"] * 2, V, P, BASE, None, tmp_path, log)
-    assert scenes == (["v2_09", "v2_01"] if all(flags) else [])
-    assert (log["status"] == "awaiting_human_review") == all(flags)
+    assert switched[0] == ("Mine_01" if reuse else "Town10HD_Opt")
+    passed_all = (reuse or passed) and navigable and painted
+    assert scenes == (["v2_09", "v2_01"] if passed_all else [])
+    assert (log["status"] == "awaiting_human_review") == passed_all
 
 
 def test_time_median_preserves_real_rgb_and_reads_sensor_settings(monkeypatch, tmp_path):

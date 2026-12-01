@@ -2,10 +2,13 @@
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 from html import escape
 import json
 from pathlib import Path
 import tempfile
+import time
+from typing import Callable
 
 import numpy as np
 
@@ -15,7 +18,7 @@ from dinoexp.local_pairs import sha256
 from dinoexp.multiscene_capture import atomic_json, capture_lock, now, read_json
 from dinoexp.search_capture import preflight
 from dinoexp.v2_pilot_capture import fit_pair, scene_run, preview
-from dinoexp.search_episodes import json_rows
+from dinoexp.search_episodes import append_row, json_rows
 from dinoexp.v2_pilot_sites import survey
 from dinoexp.v2_probe import banner_regression, describe, one_blueprint
 
@@ -40,35 +43,98 @@ def check_server(world, versions, expected, timeout):
     return dict(idle, versions=versions, frames=[first, last])
 
 
-def switch(client, name, timeout):
-    current = client.get_world()
-    preflight(current, map_name(current))
-    if map_name(current) == name:
+@dataclass
+class MapAccess:
+    client: object
+    reconnect: Callable
+    rpc_timeout: float
+    trace: Path | None = None
+
+    def note(self, target, **details):
+        row = dict(time=now(), target=target, **details)
+        print("[map] " + json.dumps(row, ensure_ascii=False), flush=True)
+        if self.trace:
+            append_row(self.trace, row)
+
+
+def switch(access, name, timeout):
+    current = access.client.get_world()
+    previous = map_name(current)
+    preflight(current, previous)
+    if previous == name:
+        access.note(name, state="already_active", actual=previous)
         return current
-    maps = [p for p in client.get_available_maps() if p.rsplit("/", 1)[-1] == name]
+    maps = [p for p in access.client.get_available_maps() if p.rsplit("/", 1)[-1] == name]
     if len(maps) != 1:
         raise ValueError(f"expected one installed map named {name}, got {maps}")
-    client.set_timeout(timeout)
-    world = client.load_world(maps[0])
+    deadline = time.monotonic() + timeout
+    access.note(name, state="loading", previous=previous, requested_path=maps[0])
+    access.client.set_timeout(timeout)
+    try:
+        access.client.load_world(maps[0])
+    except (RuntimeError, TimeoutError) as error:
+        access.note(name, state="load_failed", error=str(error))
+        raise RuntimeError(f"load_world({maps[0]}) from {previous} failed: {error}") from error
+    finally:
+        access.client.set_timeout(access.rpc_timeout)
+    last = None
+    refresh_at = time.monotonic()
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            access.client.set_timeout(min(access.rpc_timeout, left))
+            world = access.client.get_world()
+            world.wait_for_tick(min(1.0, left))
+            world = access.client.get_world()
+            last = map_name(world)
+        except (RuntimeError, TimeoutError) as error:
+            last = f"{type(error).__name__}: {error}"
+        finally:
+            access.client.set_timeout(access.rpc_timeout)
+        access.note(name, state="observed", actual=last)
+        if last == name:
+            break
+        # A new World from the same Client can share its cached map.
+        if time.monotonic() >= refresh_at:
+            access.client = access.reconnect()
+            access.client.set_timeout(access.rpc_timeout)
+            refresh_at = time.monotonic() + 5
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    else:
+        raise TimeoutError(
+            f"could not confirm {name} within {timeout}s; last observation: {last}; check CarlaUnreal travel logs"
+        )
     preflight(world, name)
     return world
 
 
 @contextmanager
-def restore_map(client, timeout):
-    original = client.get_world()
+def restore_map(access, timeout):
+    original = access.client.get_world()
     name = map_name(original)
     preflight(original, name)
     settings, weather = original.get_settings(), original.get_weather()
     camera = original.get_spectator().get_transform()
+    failure = None
     try:
         yield
+    except BaseException as error:
+        failure = error
+        raise
     finally:
         # Map loads recreate the CARLA episode, including the original spectator.
-        world = switch(client, name, timeout)
-        world.apply_settings(settings)
-        world.set_weather(weather)
-        world.get_spectator().set_transform(camera)
+        try:
+            access.client = access.reconnect()
+            access.client.set_timeout(access.rpc_timeout)
+            world = switch(access, name, timeout)
+            world.apply_settings(settings)
+            world.set_weather(weather)
+            world.get_spectator().set_transform(camera)
+        except Exception as restore_error:
+            if failure is not None:
+                raise RuntimeError(
+                    f"{failure}; also failed to restore {name}: {restore_error}"
+                ) from restore_error
+            raise
 
 
 def color_score(views, rc):
@@ -208,6 +274,12 @@ def page(root, log):
         html.append("</section>")
     if log.get("error"):
         html.append(f"<p>{escape(log['error'])}</p>")
+    if "verified_banner_source" in log:
+        html.append(
+            f"<p>横幅证据已复核，来源 {escape(log['verified_banner_source']['source'])}</p>"
+        )
+    if (root / "map_switch.jsonl").is_file():
+        html.append('<p><a href="map_switch.jsonl">切图记录</a></p>')
     for proof in sorted(root.glob("*/exposure_*/meter.json")):
         link = escape(proof.relative_to(root).as_posix())
         html.append(f'<p><a href="{link}">曝光标定 · {link}</a></p>')
@@ -242,12 +314,15 @@ def execute(carla, client, versions, spec, pilot, base, v1, root, log):
 
     timeout = pilot["map_load_timeout_seconds"]
     with restore_map(client, timeout):
-        world = switch(client, town["map"], timeout)
-        archive, frames = archive_inputs(v1, spec, root)
-        try:
-            report = banner_regression(carla, world, cfg, spec, root, archive, frames)
-        except (ValueError, TimeoutError) as e:
-            report = dict(passed=False, error=str(e))
+        if "verified_banner_source" in log:
+            report = dict(passed=True)
+        else:
+            world = switch(client, town["map"], timeout)
+            archive, frames = archive_inputs(v1, spec, root)
+            try:
+                report = banner_regression(carla, world, cfg, spec, root, archive, frames)
+            except (ValueError, TimeoutError) as e:
+                report = dict(passed=False, error=str(e))
         record("banner", report)
         world = switch(client, mine["map"], timeout)
         try:
@@ -301,14 +376,25 @@ def execute(carla, client, versions, spec, pilot, base, v1, root, log):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--plan", action="store_true")
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true")
+    mode.add_argument(
         "--check-server", action="store_true", help="read-only idle-world and frame check"
     )
     p.add_argument("--output", type=Path)
     p.add_argument("--v1-root", type=Path, default=ROOT / "data/multicar_descent_orbit_v1")
-    p.add_argument("--validate", type=Path, help="recheck both saved pilots offline")
+    mode.add_argument("--validate", type=Path, help="recheck both saved pilots offline")
+    mode.add_argument(
+        "--test-switch",
+        choices=["Mine_01", "Town10HD_Opt"],
+        help="test an idle map transition and restore the starting map",
+    )
+    p.add_argument(
+        "--reuse-banner", type=Path, help="verify and copy a passed banner gate to a fresh run"
+    )
     args = p.parse_args(argv)
+    if args.reuse_banner and (args.validate or args.plan or args.check_server or args.test_switch):
+        p.error("--reuse-banner applies only to a pilot run")
     pilot, spec = read_json(PILOT), read_json(V2)
     base = read_json(ROOT / spec["base_sensor_config"])
     base["capture"].update(
@@ -333,6 +419,23 @@ def main(argv=None):
         cfg = base["capture"]
         _, world, versions = connect(carla, cfg)
         print(json.dumps(check_server(world, versions, spec["version"], cfg["timeout"])))
+        return
+    cfg = base["capture"]
+
+    def map_access(client, trace=None):
+        return MapAccess(
+            client, lambda: carla.Client(cfg["host"], cfg["port"]), cfg["timeout"], trace
+        )
+
+    if args.test_switch:
+        with capture_lock(ROOT / "data"):
+            client, initial, versions = connect(carla, cfg)
+            check_server(initial, versions, spec["version"], cfg["timeout"])
+            access = map_access(client)
+            timeout = pilot["map_load_timeout_seconds"]
+            with restore_map(access, timeout):
+                world = switch(access, args.test_switch, timeout)
+                print(f"Verified active map: {world.get_map().name}", flush=True)
         return
     (ROOT / "out").mkdir(exist_ok=True)
     if args.output:
@@ -361,9 +464,25 @@ def main(argv=None):
         ),
     )
     try:
+        if args.reuse_banner:
+            from dinoexp.v2_pilot_validation import reuse_banner
+
+            _, frames = archive_inputs(args.v1_root, spec, root)
+            log["verified_banner_source"] = reuse_banner(args.reuse_banner.resolve(), root, frames)
+            atomic_json(root / "run.json", log)
         client, _, versions = connect(carla, base["capture"])
         with capture_lock(ROOT / "data"):
-            execute(carla, client, versions, spec, pilot, base, args.v1_root, root, log)
+            execute(
+                carla,
+                map_access(client, root / "map_switch.jsonl"),
+                versions,
+                spec,
+                pilot,
+                base,
+                args.v1_root,
+                root,
+                log,
+            )
     except BaseException as e:
         log.update(status="failed", error=f"{type(e).__name__}: {e}")
         for scene in pilot["scenes"]:

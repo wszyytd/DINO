@@ -3,6 +3,7 @@
 from collections import Counter
 from itertools import combinations
 import math
+import shutil
 
 import numpy as np
 from PIL import Image
@@ -52,7 +53,7 @@ def audit_mine(sites, base, pilot):
         raise ValueError("mine separation mismatch")
 
 
-def audit_exposures(root, config, asset):
+def audit_exposures(root, config, asset, *, banner_only=False):
     spec, base, pilot = config["v2"], config["base"]["capture"], config["pilot"]
     mine = pilot["scenes"][1]
 
@@ -68,6 +69,8 @@ def audit_exposures(root, config, asset):
         expected[scene["id"]] = (scene["map"], [main, main | spec["weather"][scene["ref_weather"]]])
     verified = {}
     allowed = list(settings_to_try(pilot["camera_attributes"], pilot["metering"]))
+    if banner_only:
+        expected = {"banner": expected["banner"]}
     for directory, (map_name, weathers) in expected.items():
         locks = read_json(root / directory / "sensor.json")["locks"]
         if [lock["weather"] for lock in locks] != weathers:
@@ -112,11 +115,7 @@ def audit_exposures(root, config, asset):
     return len(verified)
 
 
-def audit(root, log):
-    config = read_json(root / "configuration.json")
-    spec, base, pilot = config["v2"], config["base"], config["pilot"]
-    seen = {}
-
+def asset_reader(root, seen):
     def asset(item, directory=root):
         p = checked_path(directory, item["path"])
         if p not in seen:
@@ -126,7 +125,10 @@ def audit(root, log):
         with Image.open(p) as im:
             return np.asarray(im).copy()
 
-    weather_groups = audit_exposures(root, config, asset) if "metering" in pilot else None
+    return asset
+
+
+def audit_banner(root, spec, asset, archived_frames=None):
     proofs = read_json(root / "banner.json")
     expected = [
         (f, "scene_07:" + c, g)
@@ -141,6 +143,16 @@ def audit(root, log):
         raise ValueError("incomplete historical regression")
     for row in proofs["cases"]:
         pixels = {k: asset(v, root / "banner") for k, v in row["assets"].items()}
+        raw = pixels["raw_mask"] > 0
+        if archived_frames is not None:
+            frame = archived_frames[row["frame"]]
+            with Image.open(frame["objects"][row["uid"]]["mask"]["absolute"]) as im:
+                historical = np.asarray(im.convert("L")) > 0
+            iou = (raw & historical).sum() / max(1, (raw | historical).sum())
+            if frame["rgb_sha256"] != row["source_rgb_sha256"] or not math.isclose(
+                iou, row["archived_mask_iou"]
+            ):
+                raise ValueError("banner does not match the archived vehicle and view")
         keep, qa = visibility(
             pixels["full"],
             pixels["empty"],
@@ -151,14 +163,63 @@ def audit(root, log):
         )
         if (
             not row["passed"]
+            or not 0.99 <= row["restored_mask_iou"] <= 1
+            or not 0.97 <= row["archived_mask_iou"] <= 1
             or qa["status"] != row["expected"]
             or not np.array_equal(keep, pixels["confirmed"] > 0)
         ):
             raise ValueError("cannot reproduce banner gate")
         if row["expected"] == "rejected":
-            x, y, X, Y = row["audit"]["occluder_patch_xyxy"]
-            if keep[y:Y, x:X].mean() > spec["regression"]["max_occluder_patch_acceptance"]:
+            key = row["frame"] + "/" + row["uid"].split(":")[-1]
+            patch = spec["regression"]["occluder_patches_xyxy"][key]
+            x, y, X, Y = patch
+            area = raw[y:Y, x:X]
+            if (
+                patch != row["audit"]["occluder_patch_xyxy"]
+                or area.size == 0
+                or area.mean() < 0.95
+                or keep[y:Y, x:X].mean() > spec["regression"]["max_occluder_patch_acceptance"]
+            ):
                 raise ValueError("occluder patch leaked")
+
+
+def reuse_banner(source, root, archived_frames):
+    source_config = read_json(source / "configuration.json")
+    config = read_json(root / "configuration.json")
+    if any(source_config[k] != config[k] for k in ("v2", "pilot", "base")):
+        raise ValueError("source capture protocol or exposure configuration differs")
+    if read_json(source / "run.json").get("gates", {}).get("banner", {}).get("passed") is not True:
+        raise ValueError("source did not record a passed banner gate")
+    if read_json(source / "archive_audit.json") != read_json(root / "archive_audit.json"):
+        raise ValueError("source and current archive inputs differ")
+    stage = root / "banner_reuse_validation"
+    stage.mkdir()
+    shutil.copytree(source / "banner", stage / "banner")
+    shutil.copy2(source / "banner.json", stage / "banner.json")
+    shutil.copy2(source / "configuration.json", stage / "banner_source_configuration.json")
+    seen = {}
+    asset = asset_reader(stage, seen)
+    audit_exposures(stage, config, asset, banner_only=True)
+    audit_banner(stage, config["v2"], asset, archived_frames)
+    for p in stage.iterdir():
+        p.rename(root / p.name)
+    stage.rmdir()
+    return dict(
+        source=str(source),
+        files_verified=len(seen),
+        banner_sha256=sha256(root / "banner.json"),
+        configuration_sha256=sha256(root / "banner_source_configuration.json"),
+    )
+
+
+def audit(root, log):
+    config = read_json(root / "configuration.json")
+    spec, base, pilot = config["v2"], config["base"], config["pilot"]
+    seen = {}
+
+    asset = asset_reader(root, seen)
+    weather_groups = audit_exposures(root, config, asset) if "metering" in pilot else None
+    audit_banner(root, spec, asset)
     paint = read_json(root / "paint.json")
     from run_multicar_v2_pilot import choose_paint, color_score
 
