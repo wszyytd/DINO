@@ -9,10 +9,20 @@ cd /mnt/fast18/sunbo/DINO &&
 git switch codex/evidence-memory-v1 &&
 git pull --ff-only origin codex/evidence-memory-v1 &&
 conda activate carla10 &&
+python -u run_multicar_v2_pilot.py --check-server &&
 python -u run_multicar_v2_pilot.py
 ```
 
 同一条命令先执行三项检查，通过后自动采两场。每次在 `out/multicar_v2_pilot_*` 新建目录。终端打印本次路径和逐帧 clean 数。输出含逐车移车/恢复对照原图，请为大量 PNG 预留磁盘。单独查看计划可用 `python run_multicar_v2_pilot.py --plan`。
+
+`--check-server` 只读核对客户端和服务端版本、空闲状态、演员枚举和帧号推进。如果在 `world.tick()` 抛出 `std::exception`，紧接着连 `get_actors()` 也失败，请先保存同一时段的 CarlaUnreal 终端或引擎日志，再从原启动终端重启该实验专用实例。仓库记录的启动命令如下。等地图加载好后，在另一终端执行上面的检查和采集命令。
+
+```bash
+cd /mnt/fast18/sunbo/CARLA-0.10.0/Carla-0.10.0-Linux-Shipping &&
+LANG=C.UTF-8 LC_ALL=C.UTF-8 ./CarlaUnreal.sh -RenderOffScreen -nosound
+```
+
+Town 的一次测光在 ISO 12800 时中位亮度为 73。新版从 ISO 25600 开始试拍，并根据实测亮度和高光占比排除错误方向的档位。每次换档只重建 RGB 传感器，保留实例分割传感器，每组曝光仍须通过下述复拍条件。
 
 1. Town10HD_Opt 按归档车姿重复 3 个横幅例和 3 个干净对照。程序在每种地图和天气的首个校准机位实测曝光。先以 f/1.4、1/60 秒扫描 ISO，必要时改试亮度上下限相等的 histogram 档。选中的档位须连续通过 3 次独立预热复拍，每次中位亮度在 90～140，任一 RGB 通道达到 250 的像素占比 <2%，三次的平均亮度和中位亮度各自极差 ≤3 灰阶。五款车的同一光照共用选定参数，换域换天气时重新标定。测光图、实参和逐次统计见各目录下的 `exposure_*/meter.json` 与 `sensor.json`。若 RGB 近黑或分割全空，`failed_frames` 保存两张同步原图和分项统计。
 2. 移车差分每次预热 16 tick，取 5 帧中位图。原始对照噪声超限时，再对四张对照图做 3×3 均值滤波并重算噪声 P95，同时要求原像素也有移车差异。每张横幅须明确判为 rejected 且标注块残余 ≤5%，三张干净对照均须 passed。无法判定会阻止试采。

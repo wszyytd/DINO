@@ -29,6 +29,17 @@ def map_name(world):
     return world.get_map().name.rsplit("/", 1)[-1]
 
 
+def check_server(world, versions, expected, timeout):
+    if list(versions) != [expected, expected]:
+        raise ValueError(f"expected CARLA {expected} client and server, got {versions}")
+    idle = preflight(world, map_name(world))
+    first = world.get_snapshot().frame
+    last = world.wait_for_tick(timeout).frame
+    if last <= first:
+        raise RuntimeError(f"CARLA frame did not advance: {first} -> {last}")
+    return dict(idle, versions=versions, frames=[first, last])
+
+
 def switch(client, name, timeout):
     current = client.get_world()
     preflight(current, map_name(current))
@@ -291,6 +302,9 @@ def execute(carla, client, versions, spec, pilot, base, v1, root, log):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--plan", action="store_true")
+    p.add_argument(
+        "--check-server", action="store_true", help="read-only idle-world and frame check"
+    )
     p.add_argument("--output", type=Path)
     p.add_argument("--v1-root", type=Path, default=ROOT / "data/multicar_descent_orbit_v1")
     p.add_argument("--validate", type=Path, help="recheck both saved pilots offline")
@@ -315,6 +329,11 @@ def main(argv=None):
     import carla
     from capture import connect
 
+    if args.check_server:
+        cfg = base["capture"]
+        _, world, versions = connect(carla, cfg)
+        print(json.dumps(check_server(world, versions, spec["version"], cfg["timeout"])))
+        return
     (ROOT / "out").mkdir(exist_ok=True)
     if args.output:
         root = args.output.resolve()

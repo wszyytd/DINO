@@ -11,8 +11,8 @@
   },
   "warmup_ticks": 16,
   "metering": {
-    "iso_trials": [100, 200, 400, 800, 1600, 3200, 6400, 12800, 50, 25],
-    "histogram_fixed_levels": [10, 8, 6, 4, 2, 1, 0.5, 0.25, 12, 14, 16],
+    "iso_trials": [25600, 12800, 51200, 6400, 38400, 19200, 3200],
+    "histogram_fixed_levels": [8, 4, 12, 1],
     "median_min": 90,
     "median_max": 140,
     "max_clipped_fraction": 0.02,

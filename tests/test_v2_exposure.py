@@ -60,9 +60,16 @@ def test_weather_measurement_reuse_and_offline_pixel_audit(tmp_path, monkeypatch
         settings = cfg["camera_attributes"]
         sensors[0].attributes = {k: str(v) for k, v in settings.items()}
         owned.extend(sensors)
-        return sensors, settings
+        return sensors, [settings, object()]
 
-    def get(world, settings, pose, cfg, failures, tag, *, metering):
+    def rgb(carla, world, owned, cfg, settings, pose):
+        sensor = MagicMock()
+        sensor.attributes = {k: str(v) for k, v in settings.items()}
+        owned.append(sensor)
+        return sensor, settings
+
+    def get(world, queues, pose, cfg, failures, tag, *, metering):
+        settings = queues[0]
         assert metering
         level = 0 if settings["iso"] == 100 else 112
         if world.get_map().name.endswith("Mine_01"):
@@ -74,6 +81,7 @@ def test_weather_measurement_reuse_and_offline_pixel_audit(tmp_path, monkeypatch
         )
 
     monkeypatch.setattr(exposure, "spawn_sensors", spawn)
+    monkeypatch.setattr(exposure, "spawn_rgb", rgb)
     monkeypatch.setattr(exposure, "get_pair", get)
     monkeypatch.setattr(exposure, "place_camera", lambda *args: None)
     cfg = dict(
@@ -92,8 +100,11 @@ def test_weather_measurement_reuse_and_offline_pixel_audit(tmp_path, monkeypatch
         cam = exposure.WeatherCameras(None, w, [], cfg, directory)
         for weather in weather_names:
             cfg["weather"] = base["capture"]["weather"] | spec["weather"].get(weather, {})
+            segmentation = cam.sensors[1] if cam.sensors else None
             cam.ensure([0] * 6)
             cam.ensure([1] * 6)
+            if segmentation is not None:
+                assert cam.sensors[1] is segmentation and not segmentation.destroy.called
         assert len(cam.history) == len(weather_names)
         return cam
 
@@ -132,6 +143,59 @@ def test_exposure_clipping_and_repeat_drift():
     assert not exposure.stable([good, good, exposure.measure(rgb + 5, raw)], policy)
     rgb[0, :2, 0] = 255
     assert not exposure.in_range(exposure.measure(rgb, raw), policy)
+
+
+@pytest.mark.parametrize(
+    "levels, expected",
+    [
+        ({25600: 110}, [25600]),
+        ({25600: 78, 51200: 158, 38400: 117}, [25600, 51200, 38400]),
+        ({25600: 148, 12800: 73, 19200: 102}, [25600, 12800, 19200]),
+    ],
+)
+def test_manual_bracketing_uses_measured_brightness(tmp_path, monkeypatch, levels, expected):
+    pilot = read_json(app.PILOT)
+    cfg = dict(camera_attributes=pilot["camera_attributes"], metering=pilot["metering"], weather={})
+    cam = exposure.WeatherCameras(None, MagicMock(), [], cfg, tmp_path)
+    cam.map_name = "Town10HD_Opt"
+    attempted = []
+
+    def install(settings, pose):
+        attempted.append(settings["iso"])
+        assert settings["exposure_mode"] == "manual"
+        return {k: str(v) for k, v in settings.items()}
+
+    frames = itertools.count(1)
+
+    def read(*args, **kw):
+        rgb = np.full((12, 12, 3), levels[attempted[-1]], np.uint8)
+        return rgb, np.ones_like(rgb), {"rgb": {"frame": next(frames)}}
+
+    monkeypatch.setattr(cam, "install", install)
+    monkeypatch.setattr(exposure, "get_pair", read)
+    assert cam.meter([0] * 6)["settings"]["iso"] == expected[-1]
+    assert attempted == expected
+
+
+def test_read_only_health_check_exercises_actor_rpc_and_new_frame():
+    world = MagicMock()
+    world.get_map.return_value.name = "Carla/Maps/Town10HD_Opt"
+    world.get_settings.return_value.synchronous_mode = False
+    world.get_actors.return_value = []
+    world.get_snapshot.return_value.frame = 10
+    world.wait_for_tick.return_value.frame = 12
+
+    def check():
+        return app.check_server(world, ["0.10.0"] * 2, "0.10.0", 5)
+
+    assert check()["frames"] == [10, 12]
+    world.tick.assert_not_called()
+    world.wait_for_tick.return_value.frame = 10
+    with pytest.raises(RuntimeError, match="did not advance"):
+        check()
+    world.get_actors.side_effect = RuntimeError("std::exception")
+    with pytest.raises(RuntimeError, match="std::exception"):
+        check()
 
 
 def test_mapping_failure_preserves_synchronized_pixels(tmp_path, monkeypatch):

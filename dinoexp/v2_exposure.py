@@ -1,13 +1,15 @@
 """Meter a real reference view once per map and weather, then reuse fixed settings."""
 
 from pathlib import Path
+from queue import Queue
 
 import numpy as np
 from PIL import Image
 
 from .multiscene_capture import atomic_json
 from .core import image_quality
-from .dense_capture import next_pair, _rgb
+from capture import as_transform, find_blueprint
+from .dense_capture import next_pair, _rgb, _receive
 from .search_capture import frame_metadata, place_camera, save_png, spawn_sensors
 from .search_episodes import append_row, check_pair
 
@@ -50,6 +52,18 @@ def get_pair(world, queues, pose, cfg, failures, context, *, metering=False):
                 print(message, flush=True)
                 raise ValueError(message)
             return pixels, raw, metadata
+        except RuntimeError as error:
+            append_row(
+                failures,
+                dict(
+                    context=context,
+                    attempt=attempt,
+                    error=str(error),
+                    phase="synchronized acquisition",
+                    retry=False,
+                ),
+            )
+            raise
         except (TimeoutError, ValueError) as error:
             append_row(
                 failures,
@@ -119,6 +133,27 @@ def verify_settings(actual, settings):
             raise ValueError(f"RGB sensor setting mismatch: {key}={value}, requested {expected}")
 
 
+def spawn_rgb(carla, world, owned, cfg, settings, pose):
+    bp = find_blueprint(world.get_blueprint_library(), "sensor.camera.rgb")
+    attrs = dict(
+        image_size_x=cfg["width"],
+        image_size_y=cfg["height"],
+        fov=cfg["fov"],
+        sensor_tick=0,
+        **cfg["lens_attributes"],
+        **settings,
+    )
+    for key, value in attrs.items():
+        if not bp.has_attribute(key):
+            raise ValueError(f"unsupported camera attribute rgb.{key}")
+        bp.set_attribute(key, str(value))
+    actor = world.spawn_actor(bp, as_transform(carla, pose))
+    owned.append(actor)
+    queue = Queue(maxsize=24)
+    actor.listen(_receive(queue))
+    return actor, queue
+
+
 class WeatherCameras:
     def __init__(self, carla, world, owned, cfg, directory):
         self.carla, self.world, self.owned = carla, world, owned
@@ -129,19 +164,26 @@ class WeatherCameras:
         self.history = []
 
     def install(self, settings, pose):
-        for actor in self.sensors:
+        if self.sensors:
+            actor = self.sensors[0]
             actor.stop()
             if not actor.destroy():
                 raise RuntimeError("could not replace metering sensor")
             self.owned.remove(actor)
-        sensors, self.queues = spawn_sensors(
-            self.carla, self.world, self.owned, dict(self.cfg, camera_attributes=settings)
-        )
-        # calibrate holds this list across camera replacements.
-        self.sensors[:] = sensors
-        actual = dict(sensors[0].attributes)
+            self.queues[0] = None
+            self.world.tick(self.cfg["timeout"])
+            self.sensors[0], self.queues[0] = spawn_rgb(
+                self.carla, self.world, self.owned, self.cfg, settings, pose
+            )
+        else:
+            sensors, self.queues = spawn_sensors(
+                self.carla, self.world, self.owned, dict(self.cfg, camera_attributes=settings)
+            )
+            # calibrate holds this list across RGB replacements.
+            self.sensors[:] = sensors
+        actual = dict(self.sensors[0].attributes)
         verify_settings(actual, settings)
-        place_camera(self.carla, sensors, pose)
+        place_camera(self.carla, self.sensors, pose)
         return actual
 
     def ensure(self, pose):
@@ -186,9 +228,14 @@ class WeatherCameras:
         )
         filename = folder / "meter.json"
         atomic_json(filename, report)
-        for i, settings in enumerate(settings_to_try(self.cfg["camera_attributes"], policy)):
+        remaining = list(settings_to_try(self.cfg["camera_attributes"], policy))
+        while remaining:
+            settings = remaining.pop(0)
+            i = len(report["trials"])
             entry = dict(settings=settings, samples=[], passed=False)
             report["trials"].append(entry)
+            atomic_json(filename, report)
+            print(f"meter {self.map_name} trial {i + 1}: {settings}", flush=True)
             entry["actual"] = self.install(settings, pose)
             atomic_json(filename, report)
             for j in range(policy["repeat_samples"]):
@@ -226,6 +273,21 @@ class WeatherCameras:
                     else:
                         reason = "reference median outside daylight range"
                     entry["reason"] = reason
+                    if settings["exposure_mode"] == "manual":
+                        too_bright = (
+                            stats["clipped_fraction"] >= policy["max_clipped_fraction"]
+                            or stats["luma_median"] > policy["median_max"]
+                        )
+                        remaining = [
+                            s
+                            for s in remaining
+                            if s["exposure_mode"] != "manual"
+                            or (
+                                s["iso"] < settings["iso"]
+                                if too_bright
+                                else s["iso"] > settings["iso"]
+                            )
+                        ]
                     print(f"meter: {reason}", flush=True)
                     break
             frames = [s["frame"] for s in entry["samples"]]
