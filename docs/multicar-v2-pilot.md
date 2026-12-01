@@ -118,3 +118,17 @@ python -u audit_multicar_v2_clean.py out/multicar_v2_pilot_24iylhkm --replay-adj
 ```
 
 输出位于同级新目录 `multicar_v2_adjacent_*`。`replay.json` 包含逐帧噪声、确认面积、变为可用和失去资格的帧号，以及各车的覆盖判定。`low_fill.jpg` 在存在低填充率观测时展示这些车的带背景裁图。该命令仅使用服务器磁盘与 CPU，可在 CARLA 关闭时运行。旧批次缺少 ABSENT 阶段，整场回放只评估已拍阶段。
+
+### 六车机位小样
+
+从原六车 Pilot 目录读取勘位、车漆、车队与天气。在同一矿区摆位以 1024×768 和 1536×1152 两种原生分辨率拍摄，第二组沿用第一组的曝光锁。每组包括六个原机位、`orbit_002` 原地抬高两米并重新对准车群的一帧，以及 `high_probe_001` 原位独立复拍的一帧。两次高空观测只用于检查重复性。两组各八次，输出独立于正式场景。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate carla10 &&
+python -u run_multicar_v2_mine_camera_check.py out/multicar_v2_pilot_24iylhkm --capture
+```
+
+程序在专用空闲 CARLA 会话上运行，采完后恢复地图和世界设置。`out/multicar_v2_mine_camera_check_*/report.md` 按车对比两档的确认像素、填充率、噪声与最终质量，标出摆位或相机不一致的配对。`comparison.jpg` 提供对应原图裁剪。每档的 `frames.jsonl` 及掩膜都保存在各自子目录。四车场、跨域和 ABSENT 不在此次机位诊断范围内。

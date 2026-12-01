@@ -15,7 +15,7 @@ from .multicar_descent_orbit import quality, relative_azimuth, rotation, project
 from .multiscene_capture import atomic_json
 from .search_capture import save_png, spawn_scene, vehicle_tags
 from .search_episodes import append_row, instance_labels, recognition_quality
-from .v2_pilot_sites import clearance_survey, trajectory
+from .v2_pilot_sites import clearance_survey, mine_camera_check_path, trajectory
 from .v2_probe import calibrated_instances, session, crop
 from .v2_queries import check_query
 from .v2_render_checks import can_reuse_restored, contact_sheet, visibility
@@ -232,9 +232,11 @@ def fit_pair(carla, world, scene, main, ref, base, v2, pilot):
     return results
 
 
-def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
+def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root, *, camera_check=False):
     sid = scene["id"]
-    directory = root / sid
+    if camera_check and (sid != "v2_09" or len(scene["cars"]) != 6):
+        raise ValueError("the camera check requires the approved six-car mine layout")
+    directory = root / (f"native_{base['capture']['width']}" if camera_check else sid)
     directory.mkdir()
     palette = {k: pilot[k] for k in ("white", "green", "blue")}
     palette["accent"] = palette[accent]
@@ -387,6 +389,8 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
         geo = spawn(candidates, main)
         env = setup(geo, main, "main")
         path = trajectory(env[1], main["anchor"][4], len(candidates), v2, pilot)
+        if camera_check:
+            path = mine_camera_check_path(path, env[1])
         clearance_survey(carla, world, path)
         for row in path:
             for obj in env[0].values():
@@ -398,12 +402,16 @@ def scene_run(carla, world, scene, survey, base, v2, pilot, accent, root):
                     raise ValueError(f"{sid}/{row['state_id']}: actual box violates camera margin")
         for row in path:
             item = shoot(row, geo, env)
-            if row["stage"] in ("low_probe", "high_probe"):
+            if not camera_check and row["stage"] in ("low_probe", "high_probe"):
                 for uid, o in item["objects"].items():
                     if o["quality"]["eligible"] and (
                         row["stage"] != "high_probe" or o["elevation"] >= 55
                     ):
                         query(item, uid, row["stage"])
+        if camera_check:
+            scene_info.update(status="camera_check", frames=len(rows))
+            atomic_json(directory / "scene.json", scene_info)
+            return rows
         geo = relocate(carla, world, geo, ref, cfg)
         weather = world.get_weather()
         cfg["weather"].update(v2["weather"][scene["ref_weather"]])

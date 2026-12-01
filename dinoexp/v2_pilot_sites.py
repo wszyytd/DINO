@@ -67,6 +67,32 @@ def xy_layout(anchor, scene, pilot):
     return rows
 
 
+def mine_camera_check_path(path, center):
+    """Six original stations plus a height pair and an independent burst at one high station."""
+    by_id = {r["state_id"]: r for r in path}
+    checks = []
+    for name in (
+        "descent_004",
+        "orbit_000",
+        "orbit_002",
+        "orbit_005",
+        "low_probe_004",
+        "high_probe_001",
+    ):
+        row = by_id[name]
+        checks.append(dict(row))
+        if name == "orbit_002":
+            x, y, z, _, yaw, roll = row["pose"]
+            z += 2
+            pitch = -math.degrees(
+                math.atan2(z - center[2], math.hypot(x - center[0], y - center[1]))
+            )
+            checks.append(dict(row, state_id=name + "_up2m", pose=[x, y, z, pitch, yaw, roll]))
+        if name == "high_probe_001":
+            checks.append(dict(row, state_id=name + "_repeat"))
+    return checks
+
+
 def trace(carla, world, a, b):
     def location(p):
         return carla.Location(x=float(p[0]), y=float(p[1]), z=float(p[2]))
@@ -150,6 +176,8 @@ def clearance_survey(carla, world, path):
         ring = [np.array(r["pose"][:3]) for r in path if r["stage"] == stage]
         segments.append((ring[-1], ring[0]))
     for a, b in segments:
+        if np.array_equal(a, b):
+            continue
         for shift in (
             (0, 0, 0),
             (0.6, 0, 0),
