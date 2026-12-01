@@ -60,7 +60,7 @@ def stationary_sequence(photo, pose, stem, first, mapping, tags, folder, root, t
     return (image, raw, meta), record
 
 
-def measure_row(row, root):
+def measure_row(row, root, *, photometry=False):
     """Compute all four P95s with identical filtering, separate from production eligibility."""
     static = row["stationary"]
 
@@ -79,6 +79,9 @@ def measure_row(row, root):
     stationary_noise = low_high(static["start"], row["median"])
     timeline = {row["median"]["path"]: last}
     out = []
+    if photometry:
+        with Image.open(root / row["image_path"]) as im:
+            clipped = np.asarray(im.convert("RGB")).max(axis=2) >= 250
     for uid, obj in row["objects"].items():
         control, comparison = obj["occupied_control"], obj["comparison"]
         restored = comparison["restored"]
@@ -115,4 +118,8 @@ def measure_row(row, root):
                 empty_p95=quantiles[3],
             )
         )
+        if photometry:
+            out[-1]["foreground_clipped_fraction"] = (
+                float(clipped[mask].mean()) if mask.any() else None
+            )
     return out

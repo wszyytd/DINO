@@ -30,6 +30,18 @@ def session(carla, world, cfg, directory):
             for name, value in cfg["weather"].items():
                 setattr(weather, name, value)
             world.set_weather(weather)
+            if cfg.get("verify_weather"):
+                world.tick(cfg["timeout"])
+                applied = world.get_weather()
+                actual = {k: float(getattr(applied, k)) for k in cfg["weather"]}
+                atomic_json(
+                    directory / "weather.json", dict(requested=cfg["weather"], actual=actual)
+                )
+                if any(
+                    not np.isclose(actual[k], v, atol=0.001, rtol=0)
+                    for k, v in cfg["weather"].items()
+                ):
+                    raise ValueError(f"weather readback differs from request: {actual}")
             cameras = None
             if "metering" in cfg:
                 cameras = WeatherCameras(carla, world, owned, cfg, directory)

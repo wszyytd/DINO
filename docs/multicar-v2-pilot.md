@@ -149,3 +149,22 @@ python -u run_multicar_v2_noise_check.py out/multicar_v2_mine_camera_check_mn0a5
 矿区按当前地图读回的风速和显式零风、同机位控制预热 16 帧和 3 帧组成对照。若地图默认风速已经为零，只比较两种时序。到达新机位的预热和每次五帧取中位数保持一致。每站先收集全车静止的短间隔和等间隔对照，再按正式流程逐车移走、拍两次空路、还原。各组 `pairs.json` 保存每辆车的四个 P95、两段实际帧差、位姿配对和正式质检结果。静止段先于移车段，组间依次采集，风速变化的结果可用于选择设置，云反光的归因仍需额外证据。
 
 城市用原分辨率和原控制间隔、候选分辨率和短间隔零风各重拍横幅 3+3，按原掩膜与对应比例的同一区域检查残余 ≤5%。矿区零风短间隔组重复七个难机位，并补齐八个独立高角机位。报告单列各车在仰角 ≥55° 的合格机位数。相同位置的重复观测只计一次。退出码 2 表示实拍结束、诊断条件仍有未通过项。优先查看新目录 `out/multicar_v2_noise_check_*/report.md`、两组 `banner.json` 和各组 `pairs.json`。
+
+### 晴空与原云量的独立诊断
+
+`4x88wc2e` 的城市 1024 组只归档了云量 10，未记录风速。1536 组显式零风，测光中止。下一轮分两地记录，先测矿区，再测城市。每个阶段独立检查空闲状态、切图、保存结果并恢复世界。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate carla10 &&
+python -u run_multicar_v2_cloud_check.py out/multicar_v2_mine_camera_check_mn0a5pbi --stage both &&
+python -u run_multicar_v2_cloud_check.py out/multicar_v2_mine_camera_check_mn0a5pbi --stage both --capture
+```
+
+单独补测时用 `--stage mine` 或 `--stage city` 替换最后一行的 `--stage both`。每次运行创建独立的 `out/multicar_v2_cloud_check_*`。单阶段报告只判该地。
+
+- 矿区复用原始六车摆位和 ISO 38400 曝光锁。在相同的零风、太阳高度 32° / 方位 305°、机位、分辨率和控制间隔下比较云量 52 与 0，同时比较控制预热 16 帧与 3 帧。默认风速非零时另拍原云量的两组默认风速。两个零风短间隔组都实拍八个高角机位，按车统计 clean 且仰角 ≥55° 的不同位置。晴空另用太阳高度 65° / 方位 42° 拍七个难机位，单列太阳角影响。
+- 城市在 1024 和 1536 两种原生分辨率下各做云量 10 与 0 的完整 3+3，均显式设零风，太阳高度 60° / 方位 30°。固定手动 ISO 19200，安装传感器后首个测光样本预热 96 帧，再按原间隔取后两张。测光保持亮度中位数 90–140、过曝比例 <2%、三张亮度均值与中位数各自极差 ≤3。某组测光失败时保存原因，其他组可独立继续。
+- `report.md` 按组列出同一机位同一辆车的静止和还原 P95、超 15 次数、配对变化、clean 数和前景过曝比例；城市逐图列出回归状态和横幅标记块残余。逐车明细在矿区各组的 `pairs.json`，城市原始记录在各组的 `banner.json` 或 `banner/exposure_01/meter.json`。退出码 2 表示有测量缺失或所选阶段未通过。诊断结束停在报告，Pilot 和全量采集另行放行。

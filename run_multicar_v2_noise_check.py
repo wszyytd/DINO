@@ -138,6 +138,61 @@ def write_report(root, log):
     (root / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def capture_mine_arm(
+    carla, world, base, spec, pilot, scene, sites, paint, root, lock, camera, archived, arm
+):
+    folder = root / arm["name"]
+    folder.mkdir()
+    weather = dict(
+        lock["weather"],
+        wind_intensity=arm["wind"],
+        cloudiness=arm.get("cloudiness", lock["weather"]["cloudiness"]),
+    )
+    weather.update(arm.get("sun", {}))
+    # scene_run overlays the named scene weather onto the base sensor settings.
+    spec = dict(spec, weather=spec["weather"] | {scene["weather"]: weather})
+    key = (world.get_map().name, tuple(sorted(weather.items())))
+    cache = {key: dict(settings=lock["settings"], proof=str(camera / lock["proof"]))}
+    capture = dict(base["capture"], width=1536, height=1152, weather=weather, _exposure_locks=cache)
+    rows = scene_run(
+        carla,
+        world,
+        scene,
+        sites,
+        dict(base, capture=capture),
+        spec,
+        pilot,
+        paint,
+        folder,
+        camera_check=True,
+        noise_check=arm,
+    )
+    native = folder / "native_1536"
+    info = read_json(native / "scene.json")["objects"]["main"]
+    actual = info["weather"]
+    if (
+        any(abs(actual[k] - v) > 0.001 for k, v in weather.items())
+        or read_json(native / "sensor.json")["locks"][0]["settings"] != lock["settings"]
+    ):
+        raise ValueError("weather or exposure readback differs from treatment")
+    baseline = archived["high_probe_001"]["objects"]
+    bodies_match = set(info["objects"]) == set(baseline) and all(
+        pose_matches(obj["pose"], baseline[uid]["pose"]) for uid, obj in info["objects"].items()
+    )
+    pairs = []
+    for r in rows:
+        old = archived.get(r["state_id"].removesuffix("_repeat"))
+        matched = bodies_match and (
+            old is None or camera_pose_matches(r["camera_pose"], old["camera_pose"])
+        )
+        pairs.extend(
+            dict(obs, pose_matched=matched)
+            for obs in measure_row(r, folder, photometry="cloudiness" in arm)
+        )
+    atomic_json(folder / "pairs.json", pairs)
+    return dict(arm, actual_weather=actual, summary=summarize(pairs))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("camera_check", type=Path)
@@ -227,54 +282,23 @@ def main():
                 wind = float(world.get_weather().wind_intensity)
                 log["map_default_wind"] = wind
                 for arm in treatments(wind, normal, SHORT):
-                    folder = root / arm["name"]
-                    folder.mkdir()
-                    weather = dict(lock["weather"], wind_intensity=arm["wind"])
-                    key = (world.get_map().name, tuple(sorted(weather.items())))
-                    cache = {
-                        key: dict(settings=lock["settings"], proof=str(camera / lock["proof"]))
-                    }
-                    capture = dict(
-                        cfg, width=1536, height=1152, weather=weather, _exposure_locks=cache
-                    )
-                    rows = scene_run(
-                        carla,
-                        world,
-                        scene,
-                        sites,
-                        dict(base, capture=capture),
-                        spec,
-                        pilot,
-                        paint,
-                        folder,
-                        camera_check=True,
-                        noise_check=arm,
-                    )
-                    native = folder / "native_1536"
-                    info = read_json(native / "scene.json")["objects"]["main"]
-                    actual = info["weather"]
-                    if (
-                        any(abs(actual[k] - v) > 0.001 for k, v in weather.items())
-                        or read_json(native / "sensor.json")["locks"][0]["settings"]
-                        != lock["settings"]
-                    ):
-                        raise ValueError("weather or exposure readback differs from treatment")
-                    baseline = archived["high_probe_001"]["objects"]
-                    bodies_match = set(info["objects"]) == set(baseline) and all(
-                        pose_matches(obj["pose"], baseline[uid]["pose"])
-                        for uid, obj in info["objects"].items()
-                    )
-                    pairs = []
-                    for r in rows:
-                        old = archived.get(r["state_id"].removesuffix("_repeat"))
-                        matched = bodies_match and (
-                            old is None or camera_pose_matches(r["camera_pose"], old["camera_pose"])
+                    log["arms"].append(
+                        capture_mine_arm(
+                            carla,
+                            world,
+                            base,
+                            spec,
+                            pilot,
+                            scene,
+                            sites,
+                            paint,
+                            root,
+                            lock,
+                            camera,
+                            archived,
+                            arm,
                         )
-                        pairs.extend(
-                            dict(obs, pose_matched=matched) for obs in measure_row(r, folder)
-                        )
-                    atomic_json(folder / "pairs.json", pairs)
-                    log["arms"].append(dict(arm, actual_weather=actual, summary=summarize(pairs)))
+                    )
                     atomic_json(root / "run.json", log)
         (candidate,) = [a for a in log["arms"] if a["candidate"]]
         passed = all(log["banners"].values()) and candidate["summary"]["candidate_checks_passed"]

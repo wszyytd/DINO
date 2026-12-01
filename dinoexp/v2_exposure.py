@@ -239,11 +239,14 @@ class WeatherCameras:
             entry["actual"] = self.install(settings, pose)
             atomic_json(filename, report)
             for j in range(policy["repeat_samples"]):
+                sample_cfg = self.cfg
+                if j == 0 and "initial_warmup_ticks" in policy:
+                    sample_cfg = dict(self.cfg, warmup_ticks=policy["initial_warmup_ticks"])
                 rgb, raw, meta = get_pair(
                     self.world,
                     self.queues,
                     pose,
-                    self.cfg,
+                    sample_cfg,
                     folder / "retries.jsonl",
                     f"meter_{i}_{j}",
                     metering=True,
