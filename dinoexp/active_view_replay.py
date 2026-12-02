@@ -151,7 +151,7 @@ def pick(strategy, available, travel, proposals, centers, references, appearance
     return available[best]
 
 
-def replay(scene, head, planner, strategy, trial=0):
+def replay(scene, head, planner, strategy, trial=0, *, with_gaps=False):
     n, q = len(scene.frames), len(scene.queries)
     prescribed = fixed_route(strategy, n, trial)
     ref_features = np.stack([scene.features[k] for k in scene.queries])
@@ -160,6 +160,7 @@ def replay(scene, head, planner, strategy, trial=0):
     ref_plan = np.array([scene.directions[plan_source][k] for k in scene.queries])
     routes = np.empty((q, n), dtype=np.uint8)
     scores = np.empty((q, n, len(READS), len(scene.labels)), dtype=np.float32)
+    gaps = np.empty((q, n, len(scene.labels)), dtype=np.float64) if with_gaps else None
     all_ids = np.arange(n)
 
     def visit(ids, remaining, frame, banks, votes):
@@ -174,6 +175,10 @@ def replay(scene, head, planner, strategy, trial=0):
         columns = [bank.scores(ref_features[ids], ref_read[ids]) for bank in banks]
         for j, reader in enumerate(READS):
             scores[ids, step, j] = np.column_stack([s[reader] for s in columns])
+        if with_gaps:
+            for c, bank in enumerate(banks):
+                cosine = ref_read[ids] @ unit_rows(bank.slots["ray"]).T
+                gaps[ids, step, c] = np.rad2deg(np.arccos(np.clip(cosine.max(axis=1), -1, 1)))
         if not len(remaining):
             return
         if prescribed is not None:
@@ -210,11 +215,16 @@ def replay(scene, head, planner, strategy, trial=0):
         np.arange(q),
         all_ids[1:],
         0,
-        [CarMemory("3d_fuse", 8, scene.config) for _ in scene.labels],
+        [
+            CarMemory("3d_fuse", 8, scene.config, feature_dim=ref_features.shape[1])
+            for _ in scene.labels
+        ],
         np.zeros(len(scene.labels), dtype=complex),
     )
     if not np.all(np.sort(routes, axis=1) == all_ids) or not np.isfinite(scores).all():
         raise ValueError("incomplete route or invalid candidate scores")
     meters = np.zeros((q, n))
     meters[:, 1:] = np.linalg.norm(np.diff(scene.xyz[routes], axis=1), axis=-1).cumsum(axis=1)
+    if with_gaps:
+        return routes, meters, scores, gaps
     return routes, meters, scores
