@@ -27,14 +27,19 @@ def unit_rows(a):
 
 
 class CarMemory:
-    def __init__(self, writer, capacity, config):
+    def __init__(self, writer, capacity, config, *, feature_dim=FEATURE_DIM):
         if writer not in (*BOUNDED, "ema", "unlimited") or capacity < 1:
             raise ValueError("invalid memory specification")
         if writer == "ema" and capacity != 1:
             raise ValueError("EMA stores one vector")
         self.writer = writer
         self.config = config
-        self.buffer = np.zeros(capacity, dtype=SLOT)
+        layout = (
+            SLOT
+            if feature_dim == FEATURE_DIM
+            else np.dtype([("feature", "<f4", feature_dim), *SLOT.descr[1:]])
+        )
+        self.buffer = np.zeros(capacity, dtype=layout)
         self.used = np.int32(0)
 
     @property
@@ -58,7 +63,7 @@ class CarMemory:
         return out
 
     def write(self, feature, ray, azimuth, quality):
-        item = np.zeros((), dtype=SLOT)
+        item = np.zeros((), dtype=self.buffer.dtype)
         item["feature"], item["ray"] = feature, ray
         rad = np.deg2rad(azimuth)
         item["bearing"] = (np.cos(rad), np.sin(rad))
@@ -124,9 +129,11 @@ class CarMemory:
         }
 
     def storage(self):
+        feature_bytes = self.buffer.dtype["feature"].itemsize
         return dict(
             used=int(self.used),
-            appearance_bytes=int(self.used) * FEATURE_DIM * 4,
-            metadata_bytes=int(self.used) * (SLOT.itemsize - FEATURE_DIM * 4) + self.used.nbytes,
+            appearance_bytes=int(self.used) * feature_bytes,
+            metadata_bytes=int(self.used) * (self.buffer.itemsize - feature_bytes)
+            + self.used.nbytes,
             allocated_bytes=self.buffer.nbytes + self.used.nbytes,
         )
