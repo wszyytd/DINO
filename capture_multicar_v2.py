@@ -38,7 +38,7 @@ def plan(c):
     )
 
 
-def archive_inputs(v1, c, dest):
+def archive_inputs(v1, c, dest, *, include_poses=False):
     spec = c["regression"]
     scene = read_json(v1 / spec["case"] / "scene.json")
     if scene["status"] != "captured" or scene["case"]["scene_id"] != spec["scene"]:
@@ -76,6 +76,11 @@ def archive_inputs(v1, c, dest):
                     occluder_pixels_inside_old_mask=patch_pixels,
                 )
             )
+            if include_poses:
+                evidence[-1].update(
+                    camera_pose=row["camera_pose"],
+                    actor_pose=scene["objects"][spec["scene"] + ":" + label]["pose"],
+                )
             cards.append(
                 (
                     frame + "/" + label + " v1 " + obj["quality"]["quality_tier"],

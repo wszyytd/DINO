@@ -1,6 +1,26 @@
 # 多车 v2 探测与 Pilot 验收
 
-## 已确认的两场 Pilot
+## 当前入口 · 固定日光、城市回归与两场 Pilot
+
+在空闲 CARLA 0.10.0 服务器执行下列命令。输入包括原始 v1 的 scene_07，以及已审阅的 `out/multicar_v2_pilot_24iylhkm` 中的矿区勘位、paint.json 和五款车的双角度车漆证据。程序核验归档哈希、地面测量和车漆原图，复用该摆位与已验证的颜色。
+
+```bash
+cd /mnt/fast18/sunbo/DINO &&
+git switch codex/evidence-memory-v1 &&
+git pull --ff-only origin codex/evidence-memory-v1 &&
+conda activate carla10 &&
+python -u run_multicar_v2_pilot.py --plan &&
+python -u run_multicar_v2_pilot.py --check-server &&
+python -u run_multicar_v2_pilot.py --mine-source out/multicar_v2_pilot_24iylhkm
+```
+
+1. 在 Town10HD_Opt 原机位重拍 `orbit_000/C`（1024×768）。单点通过后，在 1024×768、1536×1152 各独立重拍三张横幅和三张干净图。每档都须三张明确拒收、各标记区域残余 ≤5%，三张干净车全部通过。
+2. 三关逐一从已存原图复核通过后，采城市四车 `v2_01`（1024×768）和矿区六车 `v2_09`（1536×1152，`orbit_002` 提高 2 m 并重新对准车群）。每车至少有三个实际仰角 ≥55° 的独立高空查询。换域正例沿用同一辆实体车，改变背景和车位；光照记录为固定日光。每张 ABSENT 参考来自独立供体。
+3. 每个机位保存同框原始 RGB。每辆车的控制序列独立拍摄四个有车静止 burst（第四个也是紧邻移车前的基准）、两个移车空路 burst、一个还原 burst。每个 burst 控制预热 3 帧，取 5 帧的逐像素中位图。按实际帧号核对静止和移车还原间隔，容差为 3 帧。
+4. 车身掩膜内以相同 3×3 平滑计算静止 P95 ≤15、空路 P95 ≤15、还原 P85 ≤15。保留逐像素确认、原始发布图的同像素差分、背景稳定性、几何、未确认比例 ≤20% 和还原 IoU ≥0.99。仅当配准与帧间隔有效、静止 P95 >15 时才允许在原机位对该车重试，最多重试两次。静止已稳时保留还原或遮挡失败。每次尝试在独立目录保存七组 RGB 中位图、目标掩膜、帧号、相机和还原位姿、确认掩膜与判定。
+5. 新输出位于 `out/multicar_v2_pilot_*/`。终端最后打印 `index.html` 路径，内有城市逐题记录、横幅对照和两场 Pilot 的低空、高空、换域、缺席参考拼图。状态 `awaiting_human_review` 表示两场离线验收已通过，等待人工看图。关卡失败时查看对应 `city_*/cases.json` 和每次的 `result.json`。可用 `python -u run_multicar_v2_pilot.py --validate <本次输出目录>` 重新核验完整 Pilot。
+
+## 历史运行记录 · 旧横幅与地图切换诊断
 
 服务器输出 `out/multicar_v2_pilot_7_a2xzcw` 已记录横幅闸门通过。针对从 Town 切往矿区时读回 Town 的情况，可以先做空载探针，再用旧横幅接续试采。在空闲 CARLA 实例上执行以下命令。
 

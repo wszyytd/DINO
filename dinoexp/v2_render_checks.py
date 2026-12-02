@@ -12,7 +12,7 @@ def difference(a, b):
     return np.abs(a.astype(np.int16) - b.astype(np.int16)).max(axis=2)
 
 
-def visibility(full, empty, restored, empty_repeat, mask, cfg, *, source=None):
+def visibility(full, empty, restored, empty_repeat, mask, cfg, *, source=None, stationary=None):
     """Same camera, fixed actors and weather. Compare both counterfactual captures."""
     if mask.shape != full.shape[:2] or mask.dtype != bool:
         raise ValueError("invalid instance mask")
@@ -66,6 +66,19 @@ def visibility(full, empty, restored, empty_repeat, mask, cfg, *, source=None):
     confirmed = support & (noise <= cfg["max_control_p95"]) & (signal > noise + threshold)
     unknown = 1 - float(confirmed.sum() / mask.sum())
     stable = max(bg_drift, repeat_noise) <= cfg["max_control_p95"]
+    if stationary is not None:
+        # Use the same box filter for all three independent frame-level controls.
+        # The per-pixel support above remains identical to the archived protocol.
+        def quantile(a, b, percentile):
+            pair = [np.asarray(Image.fromarray(im).filter(ImageFilter.BoxBlur(1))) for im in (a, b)]
+            return float(np.percentile(difference(*pair)[mask], percentile))
+
+        audit.update(
+            static_p95=quantile(*stationary, 95),
+            empty_p95=quantile(empty, empty_repeat, 95),
+            restore_p85=quantile(full, restored, 85),
+        )
+        stable = max(bg_drift, audit["static_p95"], audit["empty_p95"], audit["restore_p85"]) <= 15
     status = "inconclusive"
     if stable:
         status = "rejected" if unknown > cfg["max_unconfirmed_fraction"] else "passed"

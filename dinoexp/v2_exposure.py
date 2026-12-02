@@ -229,6 +229,10 @@ class WeatherCameras:
         filename = folder / "meter.json"
         atomic_json(filename, report)
         remaining = list(settings_to_try(self.cfg["camera_attributes"], policy))
+        if self.cfg.get("fixed_daylight"):
+            # Start at the previously measured daylight ISO for this map.
+            preferred = 38400 if self.map_name.rsplit("/", 1)[-1] == "Mine_01" else 19200
+            remaining.sort(key=lambda settings: settings.get("iso") != preferred)
         while remaining:
             settings = remaining.pop(0)
             i = len(report["trials"])

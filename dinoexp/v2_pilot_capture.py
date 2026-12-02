@@ -20,6 +20,7 @@ from .v2_pilot_sites import clearance_survey, mine_camera_check_path, trajectory
 from .v2_probe import calibrated_instances, session, crop
 from .v2_queries import check_query
 from .v2_render_checks import can_reuse_restored, contact_sheet, visibility
+from .v2_matched_controls import PROTOCOL, capture_controls
 from .v2_noise_check import noise_path, stationary_sequence
 
 
@@ -91,6 +92,27 @@ def annotation(
     *,
     source=None,
 ):
+    if cfg.get("fixed_daylight"):
+        confirmed, audit, attempts = capture_controls(
+            carla,
+            photo,
+            pose,
+            uid,
+            actor,
+            tf,
+            mapping,
+            source,
+            mask,
+            visibility_cfg,
+            directory,
+            root,
+        )
+        record = observation_record(
+            mask, confirmed, audit, obj, pose, uid, stage, cfg, quality_cfg, root, directory, stem
+        )
+        record["attempts"] = attempts
+        record["retry_count"] = len(attempts) - 1
+        return record, confirmed, None
     hidden = occlusion_probe_pose(pose_values(tf), pose)
     try:
         actor.set_transform(as_transform(carla, hidden))
@@ -114,6 +136,31 @@ def annotation(
         audit.update(
             status="inconclusive", reason="removal or restore did not reproduce the mask and pose"
         )
+    measurements = {
+        k: save_png(root, directory / (stem + "_" + k + ".png"), im)
+        for k, im in (("empty", empty), ("empty_repeat", repeat), ("restored", restored))
+    }
+    record = observation_record(
+        mask,
+        confirmed,
+        dict(audit, restore_iou=iou),
+        obj,
+        pose,
+        uid,
+        stage,
+        cfg,
+        quality_cfg,
+        root,
+        directory,
+        stem,
+    )
+    record.update(comparison=measurements, control_frames=[m["burst_frames"] for m in (m1, m2, m3)])
+    return record, confirmed, restored
+
+
+def observation_record(
+    mask, confirmed, audit, obj, pose, uid, stage, cfg, quality_cfg, root, directory, stem
+):
     # Supplemental check: an empty fail-closed mask always yields ineligible.
     tier_stage = {
         "low_probe": "probe",
@@ -135,30 +182,20 @@ def annotation(
     def png(suffix, im):
         return save_png(root, directory / (stem + "_" + suffix + ".png"), im)
 
-    measurements = {
-        k: png(k, im)
-        for k, im in (("empty", empty), ("empty_repeat", repeat), ("restored", restored))
-    }
     ray = (np.asarray(pose[:3]) - obj["center"]) @ rotation(obj["pose"])
     ray = ray / np.linalg.norm(ray)
-    return (
-        dict(
-            instance_uid=uid,
-            pose=obj["pose"],
-            center=obj["center"],
-            body_direction=ray.tolist(),
-            azimuth=relative_azimuth(pose, obj["center"], obj["pose"][4]),
-            elevation=math.degrees(math.asin(float(np.clip(ray[2], -1, 1)))),
-            raw_mask=png("raw_mask", mask.astype("uint8") * 255),
-            mask=png("mask", confirmed.astype("uint8") * 255),
-            quality=dict(q, confirmed_pixels=confirmed_pixels),
-            raw_quality=raw_quality,
-            visibility=dict(audit, restore_iou=iou),
-            comparison=measurements,
-            control_frames=[m["burst_frames"] for m in (m1, m2, m3)],
-        ),
-        confirmed,
-        restored,
+    return dict(
+        instance_uid=uid,
+        pose=obj["pose"],
+        center=obj["center"],
+        body_direction=ray.tolist(),
+        azimuth=relative_azimuth(pose, obj["center"], obj["pose"][4]),
+        elevation=math.degrees(math.asin(float(np.clip(ray[2], -1, 1)))),
+        raw_mask=png("raw_mask", mask.astype("uint8") * 255),
+        mask=png("mask", confirmed.astype("uint8") * 255),
+        quality=dict(q, confirmed_pixels=confirmed_pixels),
+        raw_quality=raw_quality,
+        visibility=audit,
     )
 
 
@@ -273,7 +310,8 @@ def scene_run(
         for i, (pair, pose) in enumerate(zip(cars, survey["main"]["poses"], strict=True))
     ]
     cfg = dict(base["capture"], candidates=candidates, weather=dict(base["capture"]["weather"]))
-    cfg["weather"].update(v2["weather"][scene["weather"]])
+    if not cfg.get("fixed_daylight"):
+        cfg["weather"].update(v2["weather"][scene["weather"]])
     case = dict(scene_id=sid, layout={})
     rows, questions = [], []
     registry = [sid + ":" + c["identity"] for c in candidates]
@@ -287,6 +325,8 @@ def scene_run(
         objects={},
         quality_rule=v2["visibility"],
     )
+    if cfg.get("fixed_daylight"):
+        scene_info["lighting"] = "fixed_daylight"
     atomic_json(directory / "scene.json", scene_info)
     with session(carla, world, cfg, directory) as (owned, sensors, photo):
 
@@ -364,15 +404,18 @@ def scene_run(
                     stage,
                     source=original,
                 )
-                record["occupied_control"] = before_asset
-                if can_reuse_restored(record["visibility"]):
-                    before, before_asset = restored, record["comparison"]["restored"]
-                else:
-                    before, before_asset = full, median
+                if not cfg.get("fixed_daylight"):
+                    record["occupied_control"] = before_asset
+                    if can_reuse_restored(record["visibility"]):
+                        before, before_asset = restored, record["comparison"]["restored"]
+                    else:
+                        before, before_asset = full, median
                 ignore |= masks[uid] & ~filtered
                 lanes[uid] = record
             item = dict(
-                visibility_protocol="adjacent_restore_v1",
+                visibility_protocol=PROTOCOL
+                if cfg.get("fixed_daylight")
+                else "adjacent_restore_v1",
                 state_id=stem,
                 stage=stage,
                 step=len(rows),
@@ -417,6 +460,13 @@ def scene_run(
         geo = spawn(candidates, main)
         env = setup(geo, main, "main")
         path = trajectory(env[1], main["anchor"][4], len(candidates), v2, pilot)
+        if cfg.get("fixed_daylight") and len(cars) == 6:
+            raised = next(
+                r for r in mine_camera_check_path(path, env[1]) if r["state_id"] == "orbit_002_up2m"
+            )
+            path = [
+                dict(r, pose=raised["pose"]) if r["state_id"] == "orbit_002" else r for r in path
+            ]
         if noise_check is not None:
             path = noise_path(path, env[1], noise_check["candidate"])
         elif camera_check:
@@ -443,11 +493,12 @@ def scene_run(
             atomic_json(directory / "scene.json", scene_info)
             return rows
         geo = relocate(carla, world, geo, ref, cfg)
-        weather = world.get_weather()
-        cfg["weather"].update(v2["weather"][scene["ref_weather"]])
-        for k, v in cfg["weather"].items():
-            setattr(weather, k, v)
-        world.set_weather(weather)
+        if not cfg.get("fixed_daylight"):
+            weather = world.get_weather()
+            cfg["weather"].update(v2["weather"][scene["ref_weather"]])
+            for k, v in cfg["weather"].items():
+                setattr(weather, k, v)
+            world.set_weather(weather)
         env = setup(geo, ref, "cross_ref")
         pending = set(registry)
         ref_ring = trajectory(env[1], ref["anchor"][4], len(cars), v2, pilot)

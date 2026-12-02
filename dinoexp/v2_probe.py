@@ -27,9 +27,22 @@ def session(carla, world, cfg, directory):
             settings.no_rendering_mode = False
             world.apply_settings(settings)
             weather = world.get_weather()
-            for name, value in cfg["weather"].items():
-                setattr(weather, name, value)
-            world.set_weather(weather)
+            if cfg.get("fixed_daylight"):
+                atomic_json(
+                    directory / "weather.json",
+                    dict(
+                        lighting="fixed_daylight",
+                        requested=None,
+                        readback={
+                            k: float(getattr(weather, k))
+                            for k in ("sun_altitude_angle", "sun_azimuth_angle", "cloudiness")
+                        },
+                    ),
+                )
+            else:
+                for name, value in cfg["weather"].items():
+                    setattr(weather, name, value)
+                world.set_weather(weather)
             if cfg.get("verify_weather"):
                 world.tick(cfg["timeout"])
                 applied = world.get_weather()

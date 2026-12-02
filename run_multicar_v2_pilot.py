@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from html import escape
 import json
+import shutil
 from pathlib import Path
 import tempfile
 import time
@@ -21,6 +22,10 @@ from dinoexp.v2_pilot_capture import fit_pair, scene_run, preview
 from dinoexp.search_episodes import append_row, json_rows
 from dinoexp.v2_pilot_sites import survey
 from dinoexp.v2_probe import banner_regression, describe, one_blueprint
+from dinoexp.v2_daylight_city import GATE_WIDTHS, capture_gate, audit_gate
+from dinoexp.v2_matched_controls import CONTROL_WARMUP, MAX_ATTEMPTS, PROTOCOL
+from dinoexp.v2_pilot_validation import asset_reader, audit_paint, audit_mine
+from dinoexp.core import checked_path
 
 ROOT = Path(__file__).resolve().parent
 V2 = ROOT / "configs/multicar_descent_orbit_v2.json"
@@ -215,6 +220,13 @@ def page(root, log):
         "<h1>多车试采验收</h1>",
         f"<p>{escape(log['status'])}</p>",
     ]
+    for name in GATE_WIDTHS:
+        if (root / name / "cases.json").is_file():
+            html.append(f'<p><a href="{name}/cases.json">{name} · 逐次复验</a></p>')
+            if (root / name / "comparison.jpg").is_file():
+                html.append(
+                    f'<details><summary>{name} · 横幅及干净对照</summary><img src="{name}/comparison.jpg"></details>'
+                )
     for key in GATES:
         value = log["gates"].get(key, {})
         html.append(
@@ -374,6 +386,92 @@ def execute(carla, client, versions, spec, pilot, base, v1, root, log):
     log["status"] = "awaiting_human_review"
 
 
+def archived_mine(source, root, spec, pilot, base):
+    # Accepted survey and paint records from the previously reviewed six-car run.
+    expected = {
+        "v2_09_survey.json": "043675828d87b34b5adb17f4e9d5fb8ad9aa81a773f63e513d8e4cf648212c27",
+        "paint.json": "56140ab752b8fbbdeeac6905f1afca803731eb09267401740a1d9a0aafdab2ef",
+    }
+    for filename, digest in expected.items():
+        shutil.copyfile(source / filename, root / filename)
+        if sha256(root / filename) != digest:
+            raise ValueError(f"mine evidence differs from reviewed archive: {filename}")
+    sites = read_json(root / "v2_09_survey.json")
+    audit_mine(sites, base, pilot)
+    paint = read_json(root / "paint.json")
+    for key, record in paint["blueprints"].items():
+        folder = "paint_" + key
+        for sample in record["assets"].values():
+            for kind in ("rgb", "mask"):
+                path = sample[kind]["path"]
+                dest = checked_path(root / folder, path)
+                dest.parent.mkdir(exist_ok=True, parents=True)
+                shutil.copyfile(checked_path(source / folder, path), dest)
+    verified = audit_paint(root, spec, pilot, asset_reader(root, {}))
+    return sites, verified["chosen"]
+
+
+def execute_daylight(carla, access, spec, pilot, base, v1, source, root, log):
+    from dinoexp.v2_pilot_validation import audit
+
+    town, mine = pilot["scenes"]
+    if [(s["id"], s["map"], len(s["cars"])) for s in (town, mine)] != [
+        ("v2_01", "Town10HD_Opt", 4),
+        ("v2_09", "Mine_01", 6),
+    ]:
+        raise ValueError("expected the two approved pilot layouts")
+    sites, color = archived_mine(source, root, spec, pilot, base)
+    log["gates"].update(
+        mine_survey=dict(passed=True, source=str(source)),
+        paint=dict(passed=True, source=str(source), chosen=color),
+    )
+    archive, frames = archive_inputs(v1, spec, root, include_poses=True)
+    locks = {1024: {}, 1536: {}}
+
+    def camera(width):
+        return dict(
+            base["capture"], width=width, height=width * 3 // 4, _exposure_locks=locks[width]
+        )
+
+    timeout = pilot["map_load_timeout_seconds"]
+    with restore_map(access, timeout):
+        world = switch(access, town["map"], timeout)
+        for name, width in GATE_WIDTHS.items():
+            log["status"] = "checking_" + name
+            atomic_json(root / "run.json", log)
+            report = capture_gate(name, carla, world, camera(width), spec, archive, frames, root)
+            log["gates"][name] = dict(passed=False)
+            if not report["passed"]:
+                log["gates"]["banner"] = dict(passed=False, error=name)
+                log["status"] = "gates_failed"
+                atomic_json(root / "run.json", log)
+                return
+            audit_gate(root, name, spec, asset_reader(root, {}))
+            log["gates"][name] = dict(passed=True)
+        log["gates"]["banner"] = dict(passed=True)
+        for scene, width in ((town, 1024), (mine, 1536)):
+            world = switch(access, scene["map"], timeout)
+            scene_sites = sites if scene == mine else survey(carla, world, town, spec, pilot, root)
+            log["status"] = "capturing_" + scene["id"]
+            atomic_json(root / "run.json", log)
+            log["scenes"].append(
+                scene_run(
+                    carla,
+                    world,
+                    scene,
+                    scene_sites,
+                    dict(base, capture=camera(width)),
+                    spec,
+                    pilot,
+                    color,
+                    root,
+                )
+            )
+            atomic_json(root / "run.json", log)
+    audit(root, log)
+    log["status"] = "awaiting_human_review"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group()
@@ -390,14 +488,34 @@ def main(argv=None):
         help="test an idle map transition and restore the starting map",
     )
     p.add_argument(
-        "--reuse-banner", type=Path, help="verify and copy a passed banner gate to a fresh run"
+        "--reuse-banner",
+        type=Path,
+        help="legacy option; fixed daylight gates require fresh captures",
+    )
+    p.add_argument(
+        "--mine-source",
+        type=Path,
+        default=ROOT / "out/multicar_v2_pilot_24iylhkm",
+        help="reviewed survey and paint archive; reused offline",
     )
     args = p.parse_args(argv)
-    if args.reuse_banner and (args.validate or args.plan or args.check_server or args.test_switch):
-        p.error("--reuse-banner applies only to a pilot run")
+    if args.reuse_banner:
+        p.error(
+            "fixed daylight release requires new city_single_C, city_1024 and city_1536 evidence"
+        )
     pilot, spec = read_json(PILOT), read_json(V2)
     base = read_json(ROOT / spec["base_sensor_config"])
+    for scene in pilot["scenes"]:
+        scene.update(weather="fixed_daylight", ref_weather="fixed_daylight")
+    spec["assessment"]["cross_ref"]["changes"] = ["background", "parking_pose"]
+    pilot["metering"].update(
+        initial_warmup_ticks=96,
+        histogram_fixed_levels=[],
+        iso_trials=[19200, 38400, 25600, 12800, 51200, 6400, 3200],
+    )
     base["capture"].update(
+        fixed_daylight=True,
+        weather={},
         camera_attributes=dict(pilot["camera_attributes"]),
         warmup_ticks=pilot["warmup_ticks"],
         burst=pilot["burst"],
@@ -410,7 +528,20 @@ def main(argv=None):
         print(audit(args.validate, read_json(args.validate / "run.json")))
         return
     if args.plan:
-        print(json.dumps(dict(gates=GATES, release=pilot), indent=2))
+        print(
+            json.dumps(
+                dict(
+                    lighting="fixed_daylight",
+                    protocol=PROTOCOL,
+                    control_warmup_ticks=CONTROL_WARMUP,
+                    max_static_retries=MAX_ATTEMPTS - 1,
+                    city=list(GATE_WIDTHS.items()),
+                    scene_order=["v2_01", "v2_09"],
+                    stop="awaiting_human_review",
+                ),
+                indent=2,
+            )
+        )
         return
     import carla
     from capture import connect
@@ -444,7 +575,14 @@ def main(argv=None):
     else:
         root = Path(tempfile.mkdtemp(prefix="multicar_v2_pilot_", dir=ROOT / "out"))
     print(f"Output: {root}", flush=True)
-    log = dict(gates={}, scenes=[], started=now(), status="preparing")
+    log = dict(
+        gates={},
+        scenes=[],
+        started=now(),
+        status="preparing",
+        lighting="fixed_daylight",
+        visibility_protocol=PROTOCOL,
+    )
     inputs = [
         PILOT,
         V2,
@@ -464,22 +602,17 @@ def main(argv=None):
         ),
     )
     try:
-        if args.reuse_banner:
-            from dinoexp.v2_pilot_validation import reuse_banner
-
-            _, frames = archive_inputs(args.v1_root, spec, root)
-            log["verified_banner_source"] = reuse_banner(args.reuse_banner.resolve(), root, frames)
-            atomic_json(root / "run.json", log)
-        client, _, versions = connect(carla, base["capture"])
         with capture_lock(ROOT / "data"):
-            execute(
+            client, initial, versions = connect(carla, base["capture"])
+            check_server(initial, versions, spec["version"], cfg["timeout"])
+            execute_daylight(
                 carla,
                 map_access(client, root / "map_switch.jsonl"),
-                versions,
                 spec,
                 pilot,
                 base,
                 args.v1_root,
+                args.mine_source.resolve(),
                 root,
                 log,
             )

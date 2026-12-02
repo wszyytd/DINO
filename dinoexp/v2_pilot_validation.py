@@ -12,10 +12,13 @@ from .local_pairs import sha256
 from .multiscene_capture import atomic_json, read_json
 from .search_episodes import instance_labels, json_rows
 from .v2_pilot_capture import admit
+from .v2_matched_controls import PROTOCOL, replay_controls
+from .v2_daylight_city import GATE_WIDTHS, audit_gate
 from .v2_queries import check_query
 from .v2_render_checks import can_reuse_restored, visibility
 from .v2_exposure import measure, settings_to_try, stable, verify_settings
 from .multicar_capture import placement
+from .multicar_descent_orbit import quality
 
 
 def audit_mine(sites, base, pilot):
@@ -60,13 +63,21 @@ def audit_exposures(root, config, asset, *, banner_only=False):
     def light(key):
         return base["weather"] | spec["weather"][key]
 
-    expected = {"banner": (pilot["scenes"][0]["map"], [base["weather"]])}
-    expected.update(
-        {f"paint_{bp}": (mine["map"], [light(mine["weather"])]) for bp in pilot["fleet"]}
-    )
-    for scene in pilot["scenes"]:
-        main = light(scene["weather"])
-        expected[scene["id"]] = (scene["map"], [main, main | spec["weather"][scene["ref_weather"]]])
+    daylight = base.get("fixed_daylight", False)
+    if daylight:
+        expected = {key: ("Town10HD_Opt", [{}]) for key in GATE_WIDTHS}
+        expected.update({s["id"]: (s["map"], [{}]) for s in pilot["scenes"]})
+    else:
+        expected = {"banner": (pilot["scenes"][0]["map"], [base["weather"]])}
+        expected.update(
+            {f"paint_{bp}": (mine["map"], [light(mine["weather"])]) for bp in pilot["fleet"]}
+        )
+        for scene in pilot["scenes"]:
+            main = light(scene["weather"])
+            expected[scene["id"]] = (
+                scene["map"],
+                [main, main | spec["weather"][scene["ref_weather"]]],
+            )
     verified = {}
     allowed = list(settings_to_try(pilot["camera_attributes"], pilot["metering"]))
     if banner_only:
@@ -77,6 +88,17 @@ def audit_exposures(root, config, asset, *, banner_only=False):
             raise ValueError(f"{directory}: missing or incorrect weather lock")
         for lock in locks:
             key = (map_name, tuple(sorted(lock["weather"].items())))
+            if daylight:
+                readback = read_json(root / directory / "weather.json")
+                if readback["lighting"] != "fixed_daylight" or readback["requested"] is not None:
+                    raise ValueError("invalid fixed daylight metadata")
+                width = GATE_WIDTHS.get(directory, 1536 if directory == "v2_09" else 1024)
+                if (
+                    int(lock["actual"]["image_size_x"]) != width
+                    or int(lock["actual"]["image_size_y"]) != width * 3 // 4
+                ):
+                    raise ValueError("unexpected camera resolution")
+                key += (width,)
             settings = lock["settings"]
             if settings not in allowed:
                 raise ValueError("unapproved exposure settings")
@@ -212,14 +234,7 @@ def reuse_banner(source, root, archived_frames):
     )
 
 
-def audit(root, log):
-    config = read_json(root / "configuration.json")
-    spec, base, pilot = config["v2"], config["base"], config["pilot"]
-    seen = {}
-
-    asset = asset_reader(root, seen)
-    weather_groups = audit_exposures(root, config, asset) if "metering" in pilot else None
-    audit_banner(root, spec, asset)
+def audit_paint(root, spec, pilot, asset):
     paint = read_json(root / "paint.json")
     from run_multicar_v2_pilot import choose_paint, color_score
 
@@ -234,6 +249,23 @@ def audit(root, log):
                 data[col] = (asset(a["rgb"], directory), asset(a["mask"], directory) > 0)
             if color_score(data, spec["resource_probe"]) != row["measurements"][i]:
                 raise ValueError("paint measurement mismatch")
+    return paint
+
+
+def audit(root, log):
+    config = read_json(root / "configuration.json")
+    spec, base, pilot = config["v2"], config["base"], config["pilot"]
+    seen = {}
+
+    asset = asset_reader(root, seen)
+    weather_groups = audit_exposures(root, config, asset) if "metering" in pilot else None
+    daylight = base["capture"].get("fixed_daylight", False)
+    if daylight:
+        for gate in GATE_WIDTHS:
+            audit_gate(root, gate, spec, asset)
+    else:
+        audit_banner(root, spec, asset)
+    paint = audit_paint(root, spec, pilot, asset)
     if sorted(s["id"] for s in log["scenes"]) != ["v2_01", "v2_09"]:
         raise ValueError("need exactly two pilots")
     splits = {}
@@ -283,7 +315,12 @@ def audit(root, log):
                 o["actor_id"] for o in main.values()
             }:
                 raise ValueError("absent donor identity or paint mismatch")
-        if sc["objects"]["main"]["weather"] == sc["objects"]["cross_ref"]["weather"]:
+        if daylight and sc.get("lighting") != "fixed_daylight":
+            raise ValueError("missing fixed daylight scene label")
+        if (
+            not daylight
+            and sc["objects"]["main"]["weather"] == sc["objects"]["cross_ref"]["weather"]
+        ):
             raise ValueError("unchanged reference lighting")
         rows = json_rows(d / "frames.jsonl")
         by_id = {r["state_id"]: r for r in rows}
@@ -297,7 +334,7 @@ def audit(root, log):
         for row in rows:
             original = asset(dict(path=row["image_path"], sha256=row["rgb_sha256"]))
             protocol = row.get("visibility_protocol")
-            if protocol not in (None, "adjacent_restore_v1"):
+            if protocol not in ((PROTOCOL,) if daylight else (None, "adjacent_restore_v1")):
                 raise ValueError("unknown station visibility protocol")
             median = asset(row["median"])
             masks = asset(row["raw_instance"])
@@ -311,30 +348,74 @@ def audit(root, log):
             ignore = asset(row["ignore_mask"]) > 0
             before, before_asset = median, row["median"]
             ordered = row["objects"].items()
-            if protocol:
+            if protocol and not daylight:
                 ordered = sorted(ordered, key=lambda pair: pair[1]["control_frames"][0][0])
             for uid, o in ordered:
-                if o.get("occupied_control") != (before_asset if protocol else None):
-                    raise ValueError(
-                        "occupied control does not match the preceding verified restore"
-                    )
                 raw = asset(o["raw_mask"]) > 0
                 if not np.array_equal(raw, raw_masks[uid]):
                     raise ValueError("raw mask/calibration mismatch")
-                inp = {k: asset(v) for k, v in o["comparison"].items()}
-                keep, qa = visibility(
-                    before,
-                    inp["empty"],
-                    inp["restored"],
-                    inp["empty_repeat"],
-                    raw,
-                    spec["visibility"],
-                    source=original if protocol else None,
-                )
-                if protocol and can_reuse_restored(o["visibility"]):
-                    before, before_asset = inp["restored"], o["comparison"]["restored"]
+                if daylight:
+                    camera_width = 1536 if sid == "v2_09" else 1024
+                    if raw.shape != (camera_width * 3 // 4, camera_width):
+                        raise ValueError("invalid daylight scene resolution")
+                    keep, qa = replay_controls(
+                        o["attempts"],
+                        asset,
+                        original,
+                        raw,
+                        spec["visibility"],
+                        group["objects"][uid]["pose"],
+                        row["camera_pose"],
+                        uid,
+                        source_frame=row["burst_frames"][-1],
+                    )
+                    if qa != o["visibility"] or o["retry_count"] != len(o["attempts"]) - 1:
+                        raise ValueError("matched control verdict differs")
+                    tier = {
+                        "low_probe": "probe",
+                        "high_probe": "descent",
+                        "cross_ref": "probe",
+                        "absent_ref": "probe",
+                    }.get(row["stage"], row["stage"])
+                    raw_quality = quality(
+                        raw,
+                        group["objects"][uid]["vertices"],
+                        row["camera_pose"],
+                        dict(base["capture"], width=raw.shape[1], height=raw.shape[0]),
+                        base["quality"],
+                        tier,
+                    )
+                    if raw_quality["eligible"] != o["raw_quality"]["eligible"]:
+                        raise ValueError("raw image quality differs")
+                    eligible = bool(
+                        raw_quality["eligible"]
+                        and qa["status"] == "passed"
+                        and keep.sum() >= base["quality"]["min_pixels"][tier]
+                    )
+                    if (
+                        eligible != o["quality"]["eligible"]
+                        or int(keep.sum()) != o["quality"]["confirmed_pixels"]
+                    ):
+                        raise ValueError("daylight quality or confirmed area differs")
                 else:
-                    before, before_asset = median, row["median"]
+                    if o.get("occupied_control") != (before_asset if protocol else None):
+                        raise ValueError(
+                            "occupied control does not match the preceding verified restore"
+                        )
+                    inp = {k: asset(v) for k, v in o["comparison"].items()}
+                    keep, qa = visibility(
+                        before,
+                        inp["empty"],
+                        inp["restored"],
+                        inp["empty_repeat"],
+                        raw,
+                        spec["visibility"],
+                        source=original if protocol else None,
+                    )
+                    if protocol and can_reuse_restored(o["visibility"]):
+                        before, before_asset = inp["restored"], o["comparison"]["restored"]
+                    else:
+                        before, before_asset = median, row["median"]
                 saved = asset(o["mask"]) > 0
                 if (
                     o["visibility"].get("reason")
@@ -390,6 +471,7 @@ def audit(root, log):
             scenes=datasets,
             assessment=spec["assessment"],
             human_review="pending",
+            **({"lighting": "fixed_daylight", "visibility_protocol": PROTOCOL} if daylight else {}),
         ),
     )
     atomic_json(root / "validation.json", result)
