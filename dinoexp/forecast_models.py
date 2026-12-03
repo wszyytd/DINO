@@ -15,6 +15,11 @@ RANK = 16
 WIDTH = 80
 
 
+def tail_mass(probabilities, threshold):
+    """Probability mass at or above a discrete score support point."""
+    return probabilities[..., BINS >= np.float32(threshold)].sum(axis=-1)
+
+
 def appearance_basis(scenes):
     if not scenes or not set(scenes) <= set(TRAIN):
         raise ValueError("fit the appearance basis on training scenes only")

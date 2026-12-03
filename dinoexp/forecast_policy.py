@@ -6,7 +6,7 @@ from itertools import product
 import numpy as np
 
 from .active_view_replay import TEMPERATURE, fixed_route, pick
-from .forecast_models import CARRIERS, forecasts
+from .forecast_models import CARRIERS, forecasts, tail_mass
 from .forecast_views import CandidateMask, decisions, read_state
 from .online_stopping_rules import ABSTAIN
 from .osnet_slot_memory import unit_rows
@@ -25,7 +25,9 @@ def logistic(x):
     return 1.0 / (1.0 + np.exp(-np.clip(x, -40, 40)))
 
 
-def utility(forecast, episodes, gate, setting, geometry=False, rows=slice(None)):
+def utility(
+    forecast, episodes, gate, setting, geometry=False, rows=slice(None), *, upper_tail=False
+):
     weight, risk = setting
     q, keep = episodes.query, episodes.keep
     gap = forecast.gap[rows][:, q, :]
@@ -35,10 +37,14 @@ def utility(forecast, episodes, gate, setting, geometry=False, rows=slice(None))
         return coverage
     mu = np.where(keep, forecast.mean[rows][:, q, :], -np.inf)
     sigma = forecast.std[rows][:, q, :]
-    winner = mu.argmax(-1)[..., None]
-    top = np.take_along_axis(mu - risk * sigma, winner, -1)[..., 0]
-    g = np.take_along_axis(gap, winner, -1)[..., 0]
-    commit = logistic((top - gate.tau_s) / 0.05) * logistic((gate.theta_max - g) / 10.0)
+    if upper_tail:
+        probability = tail_mass(forecast.probabilities[rows], gate.tau_s)[:, q]
+        commit = np.where(keep, probability * logistic((gate.theta_max - gap) / 10.0), 0).max(-1)
+    else:
+        winner = mu.argmax(-1)[..., None]
+        top = np.take_along_axis(mu - risk * sigma, winner, -1)[..., 0]
+        g = np.take_along_axis(gap, winner, -1)[..., 0]
+        commit = logistic((top - gate.tau_s) / 0.05) * logistic((gate.theta_max - g) / 10.0)
     reject = logistic((gate.tau_abs - (mu + risk * sigma).max(-1)) / 0.05) * logistic(
         (gate.theta_abs - worst) / 10.0
     )
@@ -139,7 +145,7 @@ class ReplayPlanner:
             )
         return self.cache[key]
 
-    def run(self, setting, methods=ALL):
+    def run(self, setting, methods=ALL, *, evidence_tail=False):
         menu, ep = self.menu, self.episodes
         carriers = tuple(sorted({m for m, p in methods if p != "native"}))
         joint = any(p in ("open", "replan") for _, p in methods)
@@ -159,6 +165,7 @@ class ReplayPlanner:
                     setting,
                     method == "geometry",
                     rows=slice(n) if mode == "repeat" else slice(None),
+                    upper_tail=evidence_tail and method == "evidence",
                 )
                 one, two = u[:n], u[n:]
             rank = one[self.parent_index]
@@ -206,7 +213,14 @@ class ReplayPlanner:
                 values = (
                     native_scores(method, state, pub, frames, ep)
                     if mode == "native"
-                    else utility(pred[method], ep, self.gate, setting, method == "geometry")
+                    else utility(
+                        pred[method],
+                        ep,
+                        self.gate,
+                        setting,
+                        method == "geometry",
+                        upper_tail=evidence_tail and method == "evidence",
+                    )
                 )
                 local = best(values[:, live], menu.total_m[idx], frames)
                 choices[method, mode].route[live] = idx[local]
