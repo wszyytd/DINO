@@ -15,22 +15,32 @@ from .online_stopping_rules import ABSTAIN
 from .two_step_forks import MATCH_M
 
 
-def geometry_choices(menu, ep, root_score, root_gap, gaps):
+def candidate_weights(ep, scores, temperature):
+    if temperature is None:
+        return ep.keep / ep.keep.sum(axis=1, keepdims=True)
+    if not np.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be finite and positive")
+    masked = np.where(ep.keep, scores[ep.query], -np.inf)
+    weight = np.exp((masked - masked.max(axis=1, keepdims=True)) / temperature)
+    return weight / weight.sum(axis=1, keepdims=True)
+
+
+def weighted_angular_gain(ep, current_gap, gaps, weights):
+    return (np.maximum(current_gap[ep.query] - gaps[:, ep.query], 0.0) * weights).sum(axis=-1)
+
+
+def geometry_choices(menu, ep, root_score, root_gap, gaps, *, temperatures=None):
     """Score at the common root, using only current matches and virtual slot angles."""
-    masked = np.where(ep.keep, root_score[ep.query], -np.inf)
-    weight = np.exp((masked - masked.max(axis=1, keepdims=True)) / TEMPERATURE)
-    weight /= weight.sum(axis=1, keepdims=True)
-    gain = np.maximum(root_gap[ep.query] - gaps[:, ep.query], 0.0)
     # The equal-weight gain control isolates the weighting change. Frozen geometry
     # additionally penalizes the worst remaining gap and is evaluated separately.
     starts, parent = np.unique(menu.first, return_inverse=True)
     order = np.lexsort((menu.second, menu.total_m, menu.first, menu.first_m))
     choices = {}
-    for method, weights in (
-        ("uniform_gain", ep.keep / ep.keep.sum(axis=1, keepdims=True)),
-        ("weighted_gain", weight),
-    ):
-        values = (gain * weights).sum(axis=-1)
+    if temperatures is None:
+        temperatures = {"uniform_gain": None, "weighted_gain": TEMPERATURE}
+    for method, temperature in temperatures.items():
+        weights = candidate_weights(ep, root_score, temperature)
+        values = weighted_angular_gain(ep, root_gap, gaps, weights)
         first = values[: len(starts)][parent]
         rank = first + 0.95 * np.maximum(values[len(starts) :] - first, 0.0)
         route = order[np.argmax(rank[order], axis=0)]
