@@ -141,17 +141,21 @@ def run(scenes, menus, gate, forks, folder):
     report(folder / "report.md", summary, reliability, totals)
 
 
+def load_frozen_evidence(original):
+    with np.load(original / "heads.npz", allow_pickle=False) as z:
+        np.testing.assert_array_equal(z["bins"], BINS)
+        head = Ridge(z["evidence_proj"].shape[0], len(BINS) + 1)
+        head.coef, head.bias, head.proj = (z["evidence_" + k] for k in ("coef", "bias", "proj"))
+        return SimpleNamespace(basis=z["basis"], evidence=head)
+
+
 def frozen_evaluation(archive, gate, args, folder):
     original = args.frozen_eval
     if read_json(original / "run.json")["forks_sha256"] != sha(args.forks / "run.json"):
         raise ValueError("published predictor menu mismatch")
     setting = read_json(original / "calibration.json")["selected"]
     setting = (setting["geometry_weight"], setting["uncertainty_penalty"])
-    with np.load(original / "heads.npz", allow_pickle=False) as z:
-        np.testing.assert_array_equal(z["bins"], BINS)
-        head = Ridge(z["evidence_proj"].shape[0], len(BINS) + 1)
-        head.coef, head.bias, head.proj = (z["evidence_" + k] for k in ("coef", "bias", "proj"))
-        heads = SimpleNamespace(basis=z["basis"], evidence=head)
+    heads = load_frozen_evidence(original)
     formal = load_formal_episodes(args.baseline / "episodes.tsv.gz")
     samples = read_json(args.cache / "features.json")["observations"]
     episodes, summary, hardrows, mini = [], [], [], []
