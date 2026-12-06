@@ -51,9 +51,9 @@ def path_inputs(public, menu):
     return X, gain
 
 
-def fill_progress(X, scores, gaps_now, threshold):
+def fill_progress(X, scores, gaps_now, threshold, near_observed):
     X = X.copy()
-    X[:, -2] = shortlist(scores, gaps_now, threshold).sum()
+    X[:, -2] = shortlist(scores, gaps_now, threshold, near_observed).sum()
     X[:, -1] = (gaps_now <= threshold.theta).sum()
     return X
 
@@ -77,11 +77,16 @@ def choose(method, menu, public, threshold, setting, model):
             singles = singles[unseen]
         order = np.lexsort((menu.first[singles], menu.first_m[singles]))
         return int(menu.first[singles[order[0]]])
+    if method == "near_first_geometry" and menu.start_zone_m is not None:
+        zone_m = menu.start_zone_m[menu.first // STATIONS]
+        menu = menu.subset(zone_m == zone_m.min())
     X, gain = path_inputs(public, menu)
-    if method == "geometry_cross":
+    if method in ("geometry_cross", "near_first_geometry"):
         value = gain
     elif method == "value_predictor":
-        prob = model.predict(fill_progress(X, public.scores, public.gaps, threshold))
+        prob = model.predict(
+            fill_progress(X, public.scores, public.gaps, threshold, public.near_observed)
+        )
         value = prob[:, GOOD] - 2 * prob[:, BAD] + 0.25 * prob[:, SHRINK]
     else:
         raise ValueError(method)

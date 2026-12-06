@@ -24,9 +24,11 @@ class Elimination:
             raise ValueError("a positive elimination margin is required")
 
 
-def shortlist(score, gap, threshold):
-    excluded = (gap <= threshold.theta) & (
-        (score < threshold.low) | (score.max(axis=-1, keepdims=True) - score > threshold.drop)
+def shortlist(score, gap, threshold, near_observed):
+    excluded = (
+        np.asarray(near_observed, dtype=bool)
+        & (gap <= threshold.theta)
+        & ((score < threshold.low) | (score.max(axis=-1, keepdims=True) - score > threshold.drop))
     )
     # No evidence of formal absence. Keep all possibilities open if all would be excluded.
     return ~excluded | excluded.all(axis=-1, keepdims=True)
@@ -38,13 +40,13 @@ def frozen_decisions(scores, gaps, gate):
     return decide(Evidence.from_trace(data), gate)[1]
 
 
-def decision(score, gap, gate, threshold):
+def decision(score, gap, gate, threshold, near_observed):
     pred = frozen_decisions(score[None], gap[None], gate)[0]
     if pred >= 0:
         return "confirm", (int(pred),)
     if pred == ABSENT:
         return "absent", ()
-    ids = np.flatnonzero(shortlist(score, gap, threshold))
+    ids = np.flatnonzero(shortlist(score, gap, threshold, near_observed))
     ordered = tuple(ids[np.argsort(-score[ids], kind="stable")].tolist())
     return ("shortlist" if len(ids) <= 2 else "continue"), ordered
 
@@ -74,6 +76,7 @@ class Public:
     reference: np.ndarray
     views: np.ndarray
     entered: np.ndarray
+    near_observed: np.ndarray
 
 
 class PhotoBook:
@@ -92,9 +95,11 @@ class PhotoBook:
                 raise ValueError("expected descent_000")
             bank = CarMemory("3d_fuse", 8, a.config, feature_dim=self.refs.shape[1])
             vote = 0j
+            near_observed = False
         else:
             prev = self.node(car, path[:-1])
             bank, vote = deepcopy(prev[0]), prev[1]
+            near_observed = prev[6]
         f = path[-1]
         # Only the requested car's cached observation key may be inspected.
         key = f"{a.frames[f]}/{self.scene_label(car)}"
@@ -103,6 +108,7 @@ class PhotoBook:
             ray = a.directions[self.head][key]
             bank.write(a.features[key], ray, angles(ray)[0], quality)
             vote += yaw_vote(a.world_rays[f, car], ray)
+            near_observed = near_observed or f != 0
         scores = bank.scores(self.refs, self.ref_rays)["max_cosine"].astype(np.float32)
         cosine = (self.ref_rays @ unit_rows(bank.slots["ray"]).T).max(axis=1)
         gap = np.rad2deg(np.arccos(np.clip(cosine, -1, 1)))
@@ -111,7 +117,7 @@ class PhotoBook:
             if self.head == "truth"
             else estimated_views(a.world_rays[:, car], vote)
         )
-        return bank, vote, scores, gap, slot_geometry([bank])[0], proposals
+        return bank, vote, scores, gap, slot_geometry([bank])[0], proposals, near_observed
 
     def scene_label(self, car):
         return self.archive.queries[0].split("/")[-1].split(":")[0] + ":" + self.archive.labels[car]
@@ -126,11 +132,16 @@ class PhotoBook:
             self.ref_rays[query],
             np.array([n[0].slots["count"].sum() for n in nodes], float),
             np.array([len(p) > 1 for p in paths]),
+            np.array([n[6] for n in nodes]),
         )
 
     def read(self, kept, query, paths):
         nodes = [self.node(c, p) for c, p in zip(kept, paths, strict=True)]
-        return np.array([n[2][query] for n in nodes]), np.array([n[3][query] for n in nodes])
+        return (
+            np.array([n[2][query] for n in nodes]),
+            np.array([n[3][query] for n in nodes]),
+            np.array([n[6] for n in nodes]),
+        )
 
 
 def advance(paths, action):

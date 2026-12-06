@@ -51,7 +51,7 @@ class Replay:
         partial_m = 0.0
         while True:
             pub = self.book.public(case.kept, case.q, paths)
-            kind, ids = decision(pub.scores, pub.gaps, gate, threshold)
+            kind, ids = decision(pub.scores, pub.gaps, gate, threshold, pub.near_observed)
             if kind != "continue":
                 break
             menu = board.menu(history, BUDGET - meters)
@@ -75,6 +75,10 @@ class Replay:
             history.append(nxt)
             paths = advance(paths, nxt)
         labels = self.a.labels
+        outcome = classify(kind, ids, case.goal)
+        miss_stage = ""
+        if outcome in ("wrong_shortlist", "wrong_confirm", "false_absent"):
+            miss_stage = "after_entry" if history else "before_entry"
         return dict(
             scene=case.name,
             query=self.a.queries[case.q],
@@ -84,7 +88,8 @@ class Replay:
             reference_identity=labels[self.a.truth[case.q]],
             method=method,
             kind=kind,
-            outcome=classify(kind, ids, case.goal),
+            outcome=outcome,
+            miss_stage=miss_stage,
             step=1 + len(history),
             meters=meters,
             crosses=crossings,

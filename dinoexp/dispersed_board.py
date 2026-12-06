@@ -18,10 +18,16 @@ class Menu:
     two: np.ndarray
     meters: np.ndarray
     first_m: np.ndarray
+    start_zone_m: np.ndarray | None = None  # start-to-centre distances, only at the root
 
     def subset(self, ids):
         return Menu(
-            self.first[ids], self.last[ids], self.two[ids], self.meters[ids], self.first_m[ids]
+            self.first[ids],
+            self.last[ids],
+            self.two[ids],
+            self.meters[ids],
+            self.first_m[ids],
+            self.start_zone_m,
         )
 
 
@@ -36,6 +42,7 @@ class Board:
         self.cost = np.zeros((self.start + 1, self.start))
         self.landing = np.full((self.n + 1, self.n), -1, int)
         points = CORNERS[list(corners)]
+        self.start_zone_m = np.linalg.norm(points - START, axis=1)
         origins = np.vstack((points, START))
         # A port is on the local orbit's median horizontal radius and median height.
         # Its direction is defined in world XY; local axes are never rotated by car identity.
@@ -90,4 +97,5 @@ class Board:
             np.r_[np.zeros(len(starts), bool), np.ones(len(a), bool)],
             np.r_[d1, total[a, b]],
             np.r_[d1, d1[a]],
+            None if history else self.start_zone_m,
         )

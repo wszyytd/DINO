@@ -57,7 +57,7 @@ def gather(replay):
         costs = [0.0]
         while True:
             pub = replay.book.public(case.kept, case.q, paths)
-            reads.append(np.stack((pub.scores, pub.gaps)))
+            reads.append((pub.scores, pub.gaps, pub.near_observed))
             menu = board.menu(hist, BUDGET - costs[-1])
             if not len(menu.first):
                 break
@@ -105,8 +105,8 @@ def training_only(logs, names):
 
 
 def first_stop(log, gate, threshold):
-    for k, (s, g) in enumerate(log.reads):
-        kind, ids = decision(s.astype(np.float32), g, gate, threshold)
+    for k, (s, g, near) in enumerate(log.reads):
+        kind, ids = decision(s.astype(np.float32), g, gate, threshold, near)
         if kind != "continue":
             return k, classify(kind, ids, log.case.goal)
     return len(log.reads), "continue"
@@ -168,7 +168,7 @@ def batch_result(reads, goal, gate, t):
     w = frozen_decisions(s, g, gate)
     confirm = w >= 0
     absent = w == ABSENT
-    live = shortlist(s, g, t)
+    live = shortlist(s, g, t, reads[:, 2])
     small = live.sum(axis=1) <= 2
     cls = np.full(len(s), OTHER)
     if goal >= 0:
@@ -190,9 +190,9 @@ def dataset(logs, names, gate, threshold):
         for sample in log.samples:
             if sample.step >= stop:
                 continue
-            s, g = log.reads[sample.step]
+            s, g, near = log.reads[sample.step]
             s = s.astype(np.float32)
-            initial = shortlist(s, g, threshold)
+            initial = shortlist(s, g, threshold, near)
             a, live_a = batch_result(sample.first, log.case.goal, gate, threshold)
             b, live_b = batch_result(sample.second, log.case.goal, gate, threshold)
             use_b = (a == OTHER) & sample.two
@@ -204,7 +204,7 @@ def dataset(logs, names, gate, threshold):
             if log.case.goal >= 0:
                 shrink &= live[:, log.case.goal]
             cls[shrink] = SHRINK
-            X.append(fill_progress(sample.X, s, g, threshold))
+            X.append(fill_progress(sample.X, s, g, threshold, near))
             y.append(cls)
             groups.append((log.case.name, log.case.q, log.case.gallery, sample.step, len(cls)))
     return np.vstack(X), np.concatenate(y), groups

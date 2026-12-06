@@ -136,6 +136,7 @@ def freeze(scenes, offsets, gate, mapper, folder):
     table(folder / "ranking_diagnostics.tsv", diag)
     gate_grid = calibrate_gate(logs, TRAIN, gate)
     settings = [(METHODS[0], None)] + [(m, p) for m, opts in SETTINGS.items() for p in opts]
+    settings.extend(("near_first_geometry", p) for p in SETTINGS["geometry_cross"])
     trials = []
     best = None
     # Validate a single common gate on actual closed-loop training routes of all methods.
@@ -157,7 +158,7 @@ def freeze(scenes, offsets, gate, mapper, folder):
             )
             for m, p in settings
         ]
-        selected = {m: max((r for r in stats if r["method"] == m), key=grade_rank) for m in METHODS}
+        selected = select_settings(stats)
         eligible = all(r["eligible"] for r in selected.values())
         idx = len(trials)
         trials.append(dict(gate=asdict(t), settings=stats, eligible=eligible))
@@ -201,6 +202,25 @@ def freeze(scenes, offsets, gate, mapper, folder):
     return cal, model, diag
 
 
+def select_settings(stats):
+    # Keep the geometric ablation identical after entry. Among jointly safe settings
+    # prefer the original geometry policy's grade; if none qualify, rank by worst risk.
+    by = {(r["method"], r["setting"]): r for r in stats}
+
+    def shared_rank(p):
+        geom = grade_rank(by["geometry_cross", p])
+        near = grade_rank(by["near_first_geometry", p])
+        return geom[0] and near[0], min(geom[1], near[1]), geom, near
+
+    shared = max(SETTINGS["geometry_cross"], key=shared_rank)
+    return {
+        m: by[m, shared]
+        if m in ("geometry_cross", "near_first_geometry")
+        else max((r for r in stats if r["method"] == m), key=grade_rank)
+        for m in METHODS
+    }
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", type=Path, default=Path("data/multicar_descent_orbit_v1"))
@@ -213,9 +233,11 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.jobs < 1:
         p.error("--jobs must be positive")
-    folder = output_folder(args.output, "experiment8_dispersed_planning_")
+    folder = output_folder(args.output, "experiment8_dispersed_planning_near_observed_")
     info = dict(
         status="running",
+        protocol="near_observed_retest",
+        methods=list(METHODS),
         cache_sha=CACHE_SHA,
         uniform_sha=UNIFORM_RUN,
         gate_sha=CALIBRATION_SHA,
