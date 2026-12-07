@@ -4,10 +4,15 @@ import argparse
 import csv
 import gzip
 import json
+import multiprocessing
+import shutil
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -24,6 +29,15 @@ from dinoexp.confirm_utility_oof import (
     route_terms,
 )
 from dinoexp.confirm_utility_report import opportunity_summary, write_report
+from dinoexp.confirm_utility_runtime import (
+    load_fold,
+    validate_source,
+    source_inventory,
+    part_path,
+    write_part,
+    read_part,
+)
+from dinoexp.confirm_utility_device import configure_replay
 from dinoexp.direction_protocol import TRAIN
 from dinoexp.dispersed_board import BUDGET, LAYOUTS
 from dinoexp.dispersed_evidence import advance
@@ -208,18 +222,22 @@ def diagnose(reader, entries, cases, models, cal, gate, t, r):
     return rows
 
 
-def run_query(spec):
+def run_query(spec, *, device="cpu", batch_size=32, layouts=None):
     scene, a, offset, q, models, cal, gate, t, r, entries, tasks = spec
     if scene not in TRAIN:
         raise ValueError("closed loop requires held training scene")
     torch.set_num_threads(1)
+    if device != "cpu":
+        configure_replay(models, device, batch_size)
+    else:
+        models.route_batch = batch_size
     sim = Replay(scene, a, offset)
     reader = Evaluator(sim)
     canonical = {(a.queries[c.q], c.gallery, c.layout): c for c in sim.cases() if c.q == q}
     rows = diagnose(reader, entries, canonical, models, cal, gate, t, r)
     episodes = {task: [] for task in tasks}
     # Cache predictions only for one query and exact visible gallery; each layout has its own menu.
-    cases = (c for c in sim.cases(range(len(LAYOUTS))) if c.q == q)
+    cases = (c for c in sim.cases(range(len(LAYOUTS)) if layouts is None else layouts) if c.q == q)
     for _, group in groupby(cases, key=lambda c: (c.gallery, c.kept)):
         planner = FourPlanner(models, cal, gate, t, r)
         for c in group:
@@ -236,13 +254,30 @@ def count_triggers(spec):
     return precision_inventory(Replay(scene, archive, offsets), gate)
 
 
+def replay_jobs(specs, device, jobs, batch_size, layouts=None):
+    fn = partial(run_query, device=device, batch_size=batch_size, layouts=layouts)
+    if device == "cpu" or jobs == 1:
+        yield from map_jobs(fn, specs, jobs)
+    else:
+        # CUDA contexts are created by spawned workers, never inherited by a fork.
+        with ProcessPoolExecutor(
+            max_workers=jobs, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
+            yield from pool.map(fn, specs, chunksize=1)
+
+
 def run(args, folder, inputs):
     scenes, offsets, gate, t, original, cals, groups, manifest = inputs
-    inventory = []
-    jobs = [(s, scenes[s], offsets[s], gate) for s in TRAIN]
-    for records in map_jobs(count_triggers, jobs, min(len(TRAIN), args.jobs)):
-        inventory.extend(records)
-        print("Real confirmation inventory:", records[0]["scene"], flush=True)
+    source = args.reuse_from
+    if source:
+        info = validate_source(source, manifest)
+        inventory = source_inventory(source, scenes)
+    else:
+        inventory = []
+        jobs = [(s, scenes[s], offsets[s], gate) for s in TRAIN]
+        for records in map_jobs(count_triggers, jobs, min(len(TRAIN), args.jobs)):
+            inventory.extend(records)
+            print("Real confirmation inventory:", records[0]["scene"], flush=True)
     table(folder / "precision_by_reference.tsv", inventory)
     prec = [
         fit_precision(held, [x for x in inventory if x["scene"] in fold_names(held)])
@@ -250,23 +285,30 @@ def run(args, folder, inputs):
     ]
     table(folder / "fold_precision.tsv", prec)
     print("Precision counts:", [(p["held"], p["correct"], p["total"]) for p in prec], flush=True)
-    data = collect(scenes, offsets, gate, t)
+    data = None
     rows, closed = [], {task: [] for task in manifest["tasks"]}
     fold_files = {}
     for p in prec:
         held = p["held"]
-        print("Rebuilding archived world/belief fold:", held, flush=True)
-        models = make_fold(data, held, original, SETTING)
         checkpoint = folder / f"fold_{held}.pt"
-        torch.save(
-            {
-                "world": models.world.state_dict(),
-                "belief": models.belief.state_dict(),
-                "fit": list(fold_names(held)),
-                "held": held,
-            },
-            checkpoint,
-        )
+        if source and (source / checkpoint.name).is_file():
+            shutil.copyfile(source / checkpoint.name, checkpoint)
+            models = load_fold(checkpoint, held, info.get("fold_sha256", {}).get(checkpoint.name))
+            print("Loaded frozen checkpoint:", held, flush=True)
+        else:
+            if data is None:
+                data = collect(scenes, offsets, gate, t)
+            print("Rebuilding archived world/belief on CPU:", held, flush=True)
+            models = make_fold(data, held, original, SETTING)
+            torch.save(
+                {
+                    "world": models.world.state_dict(),
+                    "belief": models.belief.state_dict(),
+                    "fit": list(fold_names(held)),
+                    "held": held,
+                },
+                checkpoint,
+            )
         fold_files[checkpoint.name] = sha(checkpoint)
         specs = [
             (
@@ -284,12 +326,48 @@ def run(args, folder, inputs):
             )
             for i, query in enumerate(scenes[held].queries)
         ]
-        for i, (part, result) in enumerate(map_jobs(run_query, specs, args.jobs), 1):
+        signature = dict(
+            fold=fold_files[checkpoint.name],
+            tasks=manifest["tasks"],
+            r=p["r"],
+            backend=manifest["backend"],
+            scene=held,
+        )
+        remaining = []
+
+        def accumulate(pair):
+            part, result = pair
             rows.extend(part)
             for task in closed:
                 closed[task].extend(result[task])
-            if i % 8 == 0:
-                print(f"{held} {i}/{len(specs)} reference queries", flush=True)
+
+        for spec in specs:
+            q = spec[3]
+            sig = dict(signature, query=scenes[held].queries[q])
+            saved = read_part(part_path(source, held, q), sig) if source else None
+            if saved is None:
+                remaining.append(spec)
+            else:
+                accumulate(saved)
+                write_part(part_path(folder, held, q), sig, saved)
+        n_done = len(specs) - len(remaining)
+        print(f"{held}: {n_done} queries restored; {len(remaining)} to replay", flush=True)
+        start = perf_counter()
+        if remaining:
+            results = replay_jobs(remaining, args.device, args.jobs, args.route_batch)
+            for i, (spec, pair) in enumerate(zip(remaining, results, strict=True), 1):
+                q = spec[3]
+                write_part(
+                    part_path(folder, held, q), dict(signature, query=scenes[held].queries[q]), pair
+                )
+                accumulate(pair)
+                if i % 4 == 0 or i == len(remaining):
+                    elapsed = perf_counter() - start
+                    print(
+                        f"{held} {n_done + i}/{len(specs)} saved; {elapsed / 60:.1f} min; "
+                        f"fold ETA {(len(remaining) - i) * elapsed / i / 60:.1f} min",
+                        flush=True,
+                    )
     if (
         len(rows) != manifest["prefix_count"] * len(METHODS)
         or any(len(v) != manifest["episodes_per_task"] for v in closed.values())
@@ -315,9 +393,43 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--include-task-a", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="device for frozen world/belief replay forwards",
+    )
+    parser.add_argument("--route-batch", type=int, help="two-look routes per forward block")
+    parser.add_argument(
+        "--reuse-from",
+        type=Path,
+        help="read existing precision counts, fold checkpoints and compatible query parts",
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="time paired CPU and requested-backend query slices instead of a full run",
+    )
+    parser.add_argument(
+        "--baseline-jobs", type=int, default=8, help="CPU pool size for the paired benchmark"
+    )
+    parser.add_argument(
+        "--bench-queries",
+        type=int,
+        default=8,
+        help="reference queries used by the paired benchmark",
+    )
     args = parser.parse_args(argv)
-    if args.jobs < 1:
-        parser.error("jobs must be positive")
+    if args.route_batch is None:
+        args.route_batch = 128 if args.device == "cuda" else 32
+    if min(args.jobs, args.route_batch, args.baseline_jobs, args.bench_queries) < 1:
+        parser.error("worker, batch and query counts must be positive")
+    if args.benchmark and (not args.reuse_from or args.plan_only):
+        parser.error("--benchmark needs --reuse-from and runs separately from --plan-only")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error(
+            "CUDA unavailable in this Python environment; check torch.version.cuda and nvidia-smi"
+        )
     torch.set_num_threads(1)
     folder = output_folder(args.output, "experiment8_confirm_utility_oof_")
     print("Output:", folder, flush=True)
@@ -325,6 +437,27 @@ def main(argv=None):
     try:
         inputs = preflight(args)
         manifest = inputs[-1]
+        if args.device == "cuda":
+            device_name = torch.cuda.get_device_name(0)
+        else:
+            device_name = "cpu"
+        manifest["backend"] = dict(
+            device=args.device,
+            hardware=device_name,
+            route_batch=args.route_batch,
+            torch=str(torch.__version__),
+            cuda=torch.version.cuda,
+        )
+        manifest["jobs"] = args.jobs
+        if args.reuse_from:
+            validate_source(args.reuse_from, manifest)
+        if args.benchmark:
+            from dinoexp.confirm_utility_benchmark import benchmark
+
+            write_json(folder / "run.json", dict(manifest, status="benchmark_running"))
+            result = benchmark(args, folder, inputs, replay_jobs)
+            write_json(folder / "run.json", dict(manifest, status="benchmark_complete", **result))
+            return
         if args.plan_only:
             write_json(folder / "run.json", dict(manifest, status="preflight_complete"))
             print(

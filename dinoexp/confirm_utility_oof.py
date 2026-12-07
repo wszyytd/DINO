@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from .confirm_cal_training import fold_names
+from .confirm_utility_device import device_arrival, move_packed
 from .direction_protocol import TRAIN
 from .dispersed_board import BUDGET, STATIONS
 from .dispersed_evidence import advance, frozen_decisions, shortlist
@@ -40,10 +41,15 @@ def route_terms(models, cal, state, menu, gate, threshold, task):
     n = len(state.cars)
     before = scores[0, :n].numpy(), gaps[0, :n].numpy()
     live = shortlist(*before, threshold, root.near[0, :n].numpy())
-    belief = models.belief(root)[0].numpy()
+    device = getattr(models, "route_device", None)
+    forward = arrival
+    if device is not None:
+        root = move_packed(root, device)
+        forward = device_arrival
+    belief = models.belief(root)[0].cpu().numpy()
     context = gate, threshold, task, live, -(belief * np.log(belief.clip(1e-12))).sum()
     starts, inv = np.unique(menu.first, return_inverse=True)
-    first, w, x, readout = arrival(
+    first, w, x, readout = forward(
         models.world,
         models.belief,
         root.take(np.zeros(len(starts), int)),
@@ -58,14 +64,15 @@ def route_terms(models, cal, state, menu, gate, threshold, task):
     # For two looks the live parent's progress is replaced by its child's return.
     absorbed = (w[..., None] * terminal).sum(1)
     out[menu.two] = absorbed[inv[menu.two]]
-    for lo in range(0, len(menu.two), 32):
-        routes = lo + np.flatnonzero(menu.two[lo : lo + 32])
+    batch_size = getattr(models, "route_batch", 32)
+    for lo in range(0, len(menu.two), batch_size):
+        routes = lo + np.flatnonzero(menu.two[lo : lo + batch_size])
         i, j = np.nonzero(alive[inv[routes]] > 0)
         if not len(i):
             continue
         ids = routes[i]
         p = inv[ids]
-        _, cw, cx, cr = arrival(
+        _, cw, cx, cr = forward(
             models.world,
             models.belief,
             first.take(p * w.shape[1] + j),
